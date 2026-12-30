@@ -62,3 +62,49 @@ pub fn pick_save(suggested: str) -> Option<str> needs { std.sys.Process } {
     zargs.push("--filename=${suggested}")
     siv.dialogs.capture("zenity", zargs)
 }
+
+/// Exit code of `program` with `args`, or None when it could not be run at all.
+fn exit_code(program: str, args: Vec<str>) -> Option<i32> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
+    match out {
+        .Some(o) => match o.status {
+            .Code { code } => .Some(code.to_i32())
+            _ => .Some(-1i32)
+        }
+        .None => .None
+    }
+}
+
+/// Native confirmation message box (KDE `kdialog`, fallback `zenity`) with the OK button
+/// as the default, so Enter confirms and Esc cancels. None when no dialog tool exists.
+pub fn confirm(title: str, text: str, ok_label: str, cancel_label: str) -> Option<bool> needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("--title")
+    args.push(title.clone())
+    args.push("--warningyesno")
+    args.push(text.clone())
+    args.push("--yes-label")
+    args.push(ok_label.clone())
+    args.push("--no-label")
+    args.push(cancel_label.clone())
+    args.push("--default")
+    args.push("yes")
+    match siv.dialogs.exit_code("kdialog", args) {
+        .Some(0i32) => return .Some(true)
+        .Some(_) => return .Some(false)
+        .None => {}
+    }
+    let zargs: Vec<str> = []
+    zargs.push("--title=${title}")
+    zargs.push("--question")
+    zargs.push("--text=${text}")
+    zargs.push("--ok-label=${ok_label}")
+    zargs.push("--cancel-label=${cancel_label}")
+    match siv.dialogs.exit_code("zenity", zargs) {
+        .Some(0i32) => .Some(true)
+        .Some(_) => .Some(false)
+        .None => .None
+    }
+}

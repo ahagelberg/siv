@@ -162,6 +162,8 @@ pub struct App {
     pos_grace_until_ns: u64 = 0u64
     pending_pos: Option<siv.settings.Point2> = .None
     pending_since_ns: u64 = 0u64
+    /// The delete confirmation was already offered through the OS dialog.
+    delete_asked: bool = false
     xdnd_ready: bool = false
     xdnd_tries: u8 = 0u8
 }
@@ -254,6 +256,7 @@ fn App.pan_zoom_center(s: siv.App) -> (f32, f32) {
 }
 
 fn confirm_delete(mut s: siv.App) {
+    s.delete_asked = false
     match s.pending_delete.clone() {
         .Some(path) => {
             s.pending_delete = .None
@@ -389,7 +392,10 @@ pub fn on(mut s: siv.App, move msg: siv.Msg, mut cmds: ui.Cmds<siv.Msg>) {
         .SaveFile => { s.want_save_picker = true }
         .CopyImage => { s.notice = "Copying images to the clipboard is not available in the Blood build" }
         .DeleteKey => {
-            if s.playlist.current() is .Some(path) { s.pending_delete = .Some(path.clone()) }
+            if s.playlist.current() is .Some(path) {
+                s.pending_delete = .Some(path.clone())
+                s.delete_asked = false
+            }
         }
         .ShowInfo => {
             if s.show_info { s.show_info = false } else { s.want_info = true }
@@ -400,6 +406,7 @@ pub fn on(mut s: siv.App, move msg: siv.Msg, mut cmds: ui.Cmds<siv.Msg>) {
         .ConfirmDelete => { siv.confirm_delete(mut s) }
         .RenameAccepted => { siv.accept_rename(mut s) }
         .CancelDialog => {
+            s.delete_asked = false
             let declined = match s.pending_rename {
                 .Some(offer) => offer.from.clone()
                 .None => ""
@@ -731,6 +738,24 @@ pub fn sync_window(mut sh: ui.Window, mut s: siv.App, vpw: f32, vph: f32) -> Opt
                     .None => {}
                 }
             }
+            .None => {}
+        }
+    }
+    if s.pending_delete is .Some(_) && !s.delete_asked {
+        s.delete_asked = true
+        let target = match s.pending_delete.clone() {
+            .Some(p) => p
+            .None => ""
+        }
+        let name = std.path.file_name(target) ?? target
+        // The desktop's own confirmation box (OK button is the default); without one the
+        // in-app dialog below is used instead.
+        match siv.dialogs.confirm("Delete file", "Delete ${name} permanently?", "Delete", "Cancel") {
+            .Some(true) => {
+                s.pending_delete = .None
+                s.want_delete_path = .Some(target)
+            }
+            .Some(false) => { s.pending_delete = .None }
             .None => {}
         }
     }
@@ -1256,11 +1281,13 @@ fn draw(s: siv.App, mut v: ui.View<siv.Msg>) {
         .Some(path) => std.path.file_name(path) ?? path
         .None => ""
     }
+    // Fallback confirmation when no desktop dialog tool (kdialog/zenity) answered: a
+    // message-box layout with the confirm button as the default (primary, rightmost).
     ui.kit.dialog(mut v, "delete-dialog", s.pending_delete is .Some(_), "Delete file", .Dark, .CancelDialog, { mut v =>
         v.text("q", "Delete ${delete_name} permanently?", text_st)
-        v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("delete", "Delete", .ConfirmDelete)
-            v.button("cancel", "Cancel", .CancelDialog)
+        v.row("acts", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, .CancelDialog)
+            ui.kit.button(mut v, "delete", "Delete", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .ConfirmDelete)
         }
         v.text("hint2", "Enter or Space deletes · Esc cancels", muted_st)
     })

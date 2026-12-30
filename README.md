@@ -12,7 +12,9 @@ history / settings logic in plain testable Blood.
 
 - Keyboard-driven viewing: playlist navigation, page navigation for multi-page documents and
   archive pages, view history (Backspace / Left arrow), random jump, fit / zoom ladder / wheel
-  zoom around the cursor, pan, rotate, fullscreen, play/pause animations, delete (confirmed),
+  zoom around the cursor, pan, rotate, fullscreen, play/pause animations, delete (confirmed through the desktop's native
+  message box — kdialog, or zenity as fallback — with the Delete button as default; an in-app
+  dialog with a primary default button is used when neither tool exists),
   rename offer when a file's extension does not match its bytes, image information dialog,
   settings dialog, keyboard-shortcut help, About.
 - Menu bar (File / View / Image / Options / Help) with hover switching, dropdowns, check marks
