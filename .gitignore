@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/siv_blood
+
+# build output and editor droppings
+/siv
+vendor/lib/*.so
+#*#
+.#*
+*~

@@ -1,0 +1,198 @@
+/// Windows ICO/CUR containers: the largest entry, PNG-compressed or a headerless DIB.
+namespace siv.ico
+
+fn le16(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) }
+
+fn le32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1u64].to_u64() << 8u64) | (bytes[at + 2u64].to_u64() << 16u64) | (bytes[at + 3u64].to_u64() << 24u64)
+}
+
+fn put_le32(mut v: Vec<u8>, at: u64, value: u32) {
+    v[at] = (value & 0xFFu32).to_u8()
+    v[at + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    v[at + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    v[at + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+}
+
+/// Decodes a Windows icon file to RGBA8 pixels.
+pub fn decode_ico(bytes: [u8]) -> image.Image fails { siv.decode.Failure } {
+    let n = bytes.len()
+    if n < 6u64 { fail .Failed { message: "the ICO file is too short" } }
+    if siv.ico.le16(bytes, 0u64) != 0u32 { fail .Failed { message: "not an ICO file" } }
+    let kind = siv.ico.le16(bytes, 2u64)
+    if kind != 1u32 && kind != 2u32 { fail .Failed { message: "not an ICO file" } }
+    let count = siv.ico.le16(bytes, 4u64).to_u64()
+    if count == 0u64 { fail .Failed { message: "the ICO file holds no images" } }
+    let best_score: i64 = -1
+    let best_off = 0u64
+    let best_len = 0u64
+    let best_w = 0u32
+    let best_h = 0u32
+    let best_bpp = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let e = 6u64 + i * 16u64
+        if e + 16u64 > n { fail .Failed { message: "the ICO directory is truncated" } }
+        let w = if bytes[e] == 0u8 { 256u32 } else { bytes[e].to_u32() }
+        let h = if bytes[e + 1u64] == 0u8 { 256u32 } else { bytes[e + 1u64].to_u32() }
+        let bpp = siv.ico.le16(bytes, e + 6u64)
+        let size = siv.ico.le32(bytes, e + 8u64)
+        let off = siv.ico.le32(bytes, e + 12u64)
+        i += 1u64
+        if size == 0u64 || off + size > n { continue }
+        let score = w.to_i64() * h.to_i64() * 1024i64 + bpp.to_i64()
+        if score > best_score {
+            best_score = score
+            best_off = off
+            best_len = size
+            best_w = w
+            best_h = h
+            best_bpp = bpp
+        }
+    }
+    if best_score < 0 { fail .Failed { message: "the ICO file holds no usable image" } }
+    let data: [u8] = bytes[best_off..best_off + best_len]
+    if best_len >= 8u64 {
+        let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        let is_png = true
+        for k in 0..8u64 { if data[k] != sig[k] { is_png = false } }
+        if is_png {
+            let r: Result<image.Image, image.Error> = try { .Ok(image.decode(data, image.Caps.default())?) } catch { e => .Err(e) }
+            return match r {
+                .Ok(img) => img
+                .Err(_) => fail .Failed { message: "the ICO image could not be decoded" }
+            }
+        }
+    }
+    siv.ico.decode_dib_entry(data, best_w, best_h, best_bpp)?
+}
+
+/// Decodes a headerless DIB entry: the height field is doubled (XOR bitmap plus AND mask).
+fn decode_dib_entry(dib: [u8], w: u32, h: u32, _bpp: u32) -> image.Image fails { siv.decode.Failure } {
+    if dib.len() < 40u64 { fail .Failed { message: "the icon bitmap is too short" } }
+    let header_size = siv.ico.le32(dib, 0u64)
+    if header_size < 40u64 || header_size > dib.len() { fail .Failed { message: "unsupported icon bitmap header" } }
+    let fixed: Vec<u8> = dib.to_vec()
+    siv.ico.put_le32(mut fixed, 8u64, h)
+    let r: Result<image.Image, image.Error> = try { .Ok(image.bmp_decode_dib(fixed, image.Caps.default())?) } catch { e => .Err(e) }
+    let img = match r {
+        .Ok(i) => i
+        .Err(_) => fail .Failed { message: "the icon bitmap could not be decoded" }
+    }
+    if img.w != w || img.h != h { fail .Failed { message: "the icon bitmap size does not match its directory entry" } }
+    let bits = siv.ico.le16(dib, 14u64).to_u64()
+    let compression = siv.ico.le32(dib, 16u64)
+    let clr_used = siv.ico.le32(dib, 32u64)
+    let palette_entries = if clr_used != 0u64 { clr_used } else { if bits <= 8u64 { 1u64 << bits } else { 0u64 } }
+    let xor_offset = header_size + palette_entries * 4u64
+    let xor_row = ((w.to_u64() * bits + 31u64) / 32u64) * 4u64
+    let has_alpha = false
+    if bits == 32u64 && compression == 0u64 {
+        // 32-bit BI_RGB icon bitmaps keep real alpha in the XOR bitmap's high byte.
+        let y = 0u64
+        while y < h.to_u64() {
+            let x = 0u64
+            while x < w.to_u64() {
+                let src = xor_offset + (h.to_u64() - 1u64 - y) * xor_row + x * 4u64 + 3u64
+                let a = if src < dib.len() { dib[src] } else { 255u8 }
+                img.pixels[(y * w.to_u64() + x) * 4u64 + 3u64] = a
+                if a != 0u8 { has_alpha = true }
+                x += 1u64
+            }
+            y += 1u64
+        }
+    } else {
+        let count = w.to_u64() * h.to_u64()
+        let i = 0u64
+        while i < count {
+            if img.pixels[i * 4u64 + 3u64] != 0u8 { has_alpha = true; break }
+            i += 1u64
+        }
+    }
+    if has_alpha { return img }
+    let and_offset = xor_offset + xor_row * h.to_u64()
+    let and_row = ((w.to_u64() + 31u64) / 32u64) * 4u64
+    let y = 0u64
+    while y < h.to_u64() {
+        let x = 0u64
+        while x < w.to_u64() {
+            let at = and_offset + (h.to_u64() - 1u64 - y) * and_row + x / 8u64
+            let alpha = if at < dib.len() {
+                let shift = (7u64 - (x % 8u64)).to_u8()
+                let bit = (dib[at] >> shift) & 1u8
+                if bit == 1u8 { 0u8 } else { 255u8 }
+            } else { 255u8 }
+            img.pixels[(y * w.to_u64() + x) * 4u64 + 3u64] = alpha
+            x += 1u64
+        }
+        y += 1u64
+    }
+    img
+}
+
+fn wrap(png: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // ICONDIR: reserved 0, type 1, count 1
+    out.push(0u8); out.push(0u8); out.push(1u8); out.push(0u8); out.push(1u8); out.push(0u8)
+    // ICONDIRENTRY: 4x2, 32bpp, size, offset 22
+    out.push(4u8); out.push(2u8); out.push(0u8); out.push(0u8)
+    out.push(1u8); out.push(0u8); out.push(32u8); out.push(0u8)
+    let size = png.len().to_u32()
+    out.push((size & 0xFFu32).to_u8()); out.push(((size >> 8u32) & 0xFFu32).to_u8())
+    out.push(((size >> 16u32) & 0xFFu32).to_u8()); out.push(((size >> 24u32) & 0xFFu32).to_u8())
+    out.push(22u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push_bytes(png)
+    out
+}
+
+test "a png payload ico decodes" {
+    let px: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 8u64 {
+        px.push(10u8); px.push(20u8); px.push(30u8); px.push(255u8)
+        i += 1u64
+    }
+    let png = image.png_encode(image.Image { w: 4u32, h: 2u32, pixels: move px }) catch { _ => Vec.new() }
+    let file = siv.ico.wrap(png)
+    let img = siv.ico.decode_ico(file) catch { _ => image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } }
+    assert img.w == 4u32
+    assert img.h == 2u32
+    assert img.pixels[0u64] == 10u8 && img.pixels[1u64] == 20u8 && img.pixels[2u64] == 30u8 && img.pixels[3u64] == 255u8
+}
+
+test "a 32bpp dib entry takes alpha from the and mask when alpha is zero" {
+    let out: Vec<u8> = []
+    // ICONDIR + one entry (2x2, 32bpp, size 64, offset 22)
+    out.push(0u8); out.push(0u8); out.push(1u8); out.push(0u8); out.push(1u8); out.push(0u8)
+    out.push(2u8); out.push(2u8); out.push(0u8); out.push(0u8)
+    out.push(1u8); out.push(0u8); out.push(32u8); out.push(0u8)
+    out.push(64u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(22u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    // BITMAPINFOHEADER: size 40, w 2, h 4 (doubled), planes 1, bpp 32, BI_RGB
+    out.push(40u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(2u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(4u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(1u8); out.push(0u8); out.push(32u8); out.push(0u8)
+    let z: u64 = 0u64
+    while z < 24u64 { out.push(0u8); z += 1u64 }
+    // XOR rows bottom-up: both rows are (B=1, G=2, R=3, A=0) twice
+    let row: u64 = 0u64
+    while row < 2u64 {
+        let x: u64 = 0u64
+        while x < 2u64 { out.push(1u8); out.push(2u8); out.push(3u8); out.push(0u8); x += 1u64 }
+        row += 1u64
+    }
+    // AND rows bottom-up: bottom row 0x40 (x1 transparent), top row 0x80 (x0 transparent)
+    out.push(0x40u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(0x80u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    let img = siv.ico.decode_ico(out) catch { _ => image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } }
+    assert img.w == 2u32 && img.h == 2u32
+    // top row (y=0): x0 alpha 0, x1 alpha 255
+    assert img.pixels[3u64] == 0u8
+    assert img.pixels[7u64] == 255u8
+    // bottom row (y=1): x0 alpha 255, x1 alpha 0
+    assert img.pixels[11u64] == 255u8
+    assert img.pixels[15u64] == 0u8
+    // colour bytes: R=3 G=2 B=1 in RGBA order after bmp decode
+    assert img.pixels[4u64] == 3u8 && img.pixels[5u64] == 2u8 && img.pixels[6u64] == 1u8
+}

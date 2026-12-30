@@ -1,0 +1,232 @@
+/// Scale/zoom/pan state math for the viewed image (pure, no UI types).
+namespace siv.view
+
+priv const MIN_ZOOM: f32 = 0.02
+priv const MAX_ZOOM: f32 = 64.0
+priv const ZOOM_STEPS: [f32; 9] = [0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0, 8.0]
+priv const ZOOM_TOLERANCE: f32 = 0.001
+priv const ZOOM_SNAP_RATIO: f32 = 0.12
+
+@derive(Copy, Show)
+pub enum ScaleMode {
+    /// Original size, shrunk only when the viewport is too small.
+    Default
+    /// Always fills as much of the viewport as possible, up or down.
+    Fit
+    /// Multiplier on top of the original size.
+    Manual { zoom: f32 }
+}
+
+@derive(Copy, Show)
+pub struct ViewState {
+    pub mode: ScaleMode = siv.view.ScaleMode.Default
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    /// Unsnapped zoom of the wheel gesture in progress, so magnets can be pushed through.
+    pub intent: f32 = 1.0
+}
+
+pub fn ViewState.initial(mode: ScaleMode) -> ViewState {
+    siv.view.ViewState { mode: mode, pan_x: 0.0, pan_y: 0.0, intent: 1.0 }
+}
+
+pub fn ViewState.is_manual(v: ViewState) -> bool {
+    match v.mode {
+        .Manual(z) => true
+        _ => false
+    }
+}
+
+pub fn fit_scale(iw: f32, ih: f32, vw: f32, vh: f32) -> f32 {
+    let safe_w = if iw > 0.0 { iw } else { 1.0 }
+    let safe_h = if ih > 0.0 { ih } else { 1.0 }
+    let sx = vw / safe_w
+    let sy = vh / safe_h
+    if sx < sy { sx } else { sy }
+}
+
+/// Points per image pixel for the current mode (one image pixel per point at zoom 1.0).
+pub fn ViewState.scale(v: ViewState, iw: f32, ih: f32, vw: f32, vh: f32) -> f32 {
+    let fit = fit_scale(iw, ih, vw, vh)
+    match v.mode {
+        .Default => { if 1.0 < fit { 1.0 } else { fit } }
+        .Fit => fit
+        .Manual(z) => z
+    }
+}
+
+/// Zoom relative to the original size (`scale` with a 1:1 base of 1.0).
+pub fn ViewState.zoom(v: ViewState, iw: f32, ih: f32, vw: f32, vh: f32) -> f32 {
+    v.scale(iw, ih, vw, vh)
+}
+
+pub fn ViewState.scaled_size(v: ViewState, iw: f32, ih: f32, vw: f32, vh: f32) -> (f32, f32) {
+    let s = v.scale(iw, ih, vw, vh)
+    (iw * s, ih * s)
+}
+
+/// Top-left corner of the image inside the viewport, pan included.
+pub fn ViewState.image_origin(v: ViewState, iw: f32, ih: f32, vw: f32, vh: f32) -> (f32, f32) {
+    let (sw, sh) = v.scaled_size(iw, ih, vw, vh)
+    (vw / 2.0 + v.pan_x - sw / 2.0, vh / 2.0 + v.pan_y - sh / 2.0)
+}
+
+pub fn ViewState.reset_pan(mut v: ViewState) {
+    v.pan_x = 0.0
+    v.pan_y = 0.0
+}
+
+pub fn ViewState.toggle_fit(mut v: ViewState) {
+    v.mode = match v.mode {
+        .Fit => siv.view.ScaleMode.Default
+        _ => siv.view.ScaleMode.Fit
+    }
+    v.pan_x = 0.0
+    v.pan_y = 0.0
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn ViewState.clamp_pan(mut v: ViewState, sw: f32, sh: f32, vw: f32, vh: f32) {
+    let lx = if sw > vw { (sw - vw) / 2.0 } else { 0.0 }
+    let ly = if sh > vh { (sh - vh) / 2.0 } else { 0.0 }
+    v.pan_x = clamp_f32(v.pan_x, 0.0 - lx, lx)
+    v.pan_y = clamp_f32(v.pan_y, 0.0 - ly, ly)
+}
+
+/// Sets `mode` to an explicit zoom, holding the image point under `(ax, ay)` fixed.
+priv fn ViewState.set_zoom(mut v: ViewState, target: f32, ax: f32, ay: f32, iw: f32, ih: f32, vw: f32, vh: f32) {
+    let old_scale = v.scale(iw, ih, vw, vh)
+    let safe_old = if old_scale > 0.0 { old_scale } else { 1.0 }
+    let (ox, oy) = v.image_origin(iw, ih, vw, vh)
+    let px = (ax - ox) / safe_old
+    let py = (ay - oy) / safe_old
+    v.mode = siv.view.ScaleMode.Manual { zoom: target }
+    let sw = iw * target
+    let sh = ih * target
+    v.pan_x = ax - px * target + sw / 2.0 - vw / 2.0
+    v.pan_y = ay - py * target + sh / 2.0 - vh / 2.0
+    v.clamp_pan(sw, sh, vw, vh)
+}
+
+/// Moves to the next zoom step above or below the current zoom, anchored at `(ax, ay)`.
+pub fn ViewState.zoom_step(mut v: ViewState, up: bool, ax: f32, ay: f32, iw: f32, ih: f32, vw: f32, vh: f32) {
+    let current = v.zoom(iw, ih, vw, vh)
+    let safe = if current > 0.0 { current } else { 1.0 }
+    let target = if up { next_step_up(current) } else { next_step_down(current) }
+    v.zoom_by(target / safe, ax, ay, iw, ih, vw, vh)
+}
+
+/// Continuous zoom that sticks to 100% and to the size that fills the viewport.
+pub fn ViewState.zoom_wheel(mut v: ViewState, factor: f32, ax: f32, ay: f32, iw: f32, ih: f32, vw: f32, vh: f32) {
+    let displayed = v.zoom(iw, ih, vw, vh)
+    let intent = if v.is_manual() { v.intent } else { displayed }
+    if factor > 1.0 && intent < displayed { intent = displayed }
+    if factor < 1.0 && intent > displayed { intent = displayed }
+    let fitted = fit_scale(iw, ih, vw, vh)
+    v.intent = clamp_f32(intent * factor, MIN_ZOOM, MAX_ZOOM)
+    let target = snap_zoom(v.intent, fitted)
+    v.set_zoom(target, ax, ay, iw, ih, vw, vh)
+}
+
+pub fn ViewState.zoom_by(mut v: ViewState, factor: f32, ax: f32, ay: f32, iw: f32, ih: f32, vw: f32, vh: f32) {
+    let current = v.zoom(iw, ih, vw, vh)
+    v.intent = clamp_f32(current * factor, MIN_ZOOM, MAX_ZOOM)
+    v.set_zoom(v.intent, ax, ay, iw, ih, vw, vh)
+}
+
+pub fn ViewState.pan_by(mut v: ViewState, dx: f32, dy: f32, iw: f32, ih: f32, vw: f32, vh: f32) {
+    v.pan_x = v.pan_x + dx
+    v.pan_y = v.pan_y + dy
+    let (sw, sh) = v.scaled_size(iw, ih, vw, vh)
+    v.clamp_pan(sw, sh, vw, vh)
+}
+
+priv fn next_step_up(current: f32) -> f32 {
+    for i in 0..9u64 {
+        let step = ZOOM_STEPS[i]
+        if step > current + ZOOM_TOLERANCE { return step }
+    }
+    current * 2.0
+}
+
+priv fn next_step_down(current: f32) -> f32 {
+    let i: u64 = 9u64
+    while i > 0u64 {
+        i = i - 1u64
+        let step = ZOOM_STEPS[i]
+        if step < current - ZOOM_TOLERANCE { return step }
+    }
+    current / 2.0
+}
+
+priv fn snap_zoom(intent: f32, fitted: f32) -> f32 {
+    let d_one = abs_f32(intent - 1.0)
+    let d_fit = abs_f32(intent - fitted)
+    let one_ok = d_one <= ZOOM_SNAP_RATIO
+    let fit_ok = d_fit <= abs_f32(fitted) * ZOOM_SNAP_RATIO
+    if one_ok && (!fit_ok || d_one <= d_fit) { return 1.0 }
+    if fit_ok { return fitted }
+    intent
+}
+
+test "default mode keeps original size when it fits" {
+    let v = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    assert v.scale(400.0, 300.0, 800.0, 600.0) == 1.0
+}
+
+test "default mode shrinks oversized images but fit upscales small ones" {
+    let v = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    assert v.scale(4000.0, 3000.0, 800.0, 600.0) == 0.2
+    let f = siv.view.ViewState.initial(siv.view.ScaleMode.Fit)
+    assert f.scale(40.0, 30.0, 800.0, 600.0) == 20.0
+}
+
+test "zoom keeps the anchor over the same image point" {
+    let v = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    let (ox, oy) = v.image_origin(1000.0, 1000.0, 800.0, 600.0)
+    let s0 = v.scale(1000.0, 1000.0, 800.0, 600.0)
+    let ax = 500.0
+    let ay = 200.0
+    let img_x = (ax - ox) / s0
+    let img_y = (ay - oy) / s0
+    v.zoom_by(2.0, ax, ay, 1000.0, 1000.0, 800.0, 600.0)
+    let (nx, ny) = v.image_origin(1000.0, 1000.0, 800.0, 600.0)
+    let s1 = v.scale(1000.0, 1000.0, 800.0, 600.0)
+    let moved_x = (ax - nx) / s1
+    let moved_y = (ay - ny) / s1
+    assert abs_f32(img_x - moved_x) < 0.01
+    assert abs_f32(img_y - moved_y) < 0.01
+}
+
+test "panning a fitting image stays centered" {
+    let v = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    v.pan_by(50.0, 40.0, 100.0, 100.0, 800.0, 600.0)
+    assert v.pan_x == 0.0
+    assert v.pan_y == 0.0
+}
+
+test "default mode shrinks a 1000x1000 image to 60 percent and steps climb the ladder from there" {
+    let v = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    assert v.zoom(1000.0, 1000.0, 800.0, 600.0) == 0.6
+    v.zoom_step(true, 400.0, 300.0, 1000.0, 1000.0, 800.0, 600.0)
+    assert v.zoom(1000.0, 1000.0, 800.0, 600.0) == 0.75
+    v.zoom_step(true, 400.0, 300.0, 1000.0, 1000.0, 800.0, 600.0)
+    assert v.zoom(1000.0, 1000.0, 800.0, 600.0) == 1.0
+}
+
+test "wheel zoom snaps to 100 percent near one and to fit near the fit size" {
+    let v = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    v.zoom_wheel(1.05, 400.0, 300.0, 400.0, 300.0, 800.0, 600.0)
+    assert v.zoom(400.0, 300.0, 800.0, 600.0) == 1.0
+    let big = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    big.zoom_wheel(1.05, 400.0, 300.0, 1000.0, 1000.0, 800.0, 600.0)
+    assert big.zoom(1000.0, 1000.0, 800.0, 600.0) == 0.6
+}
+

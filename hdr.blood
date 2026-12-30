@@ -1,0 +1,203 @@
+/// Radiance RGBE (.hdr) decoding: scanline RLE, tone-mapped to 8-bit sRGB RGBA.
+namespace siv.hdr
+
+fn skip_spaces(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i < bytes.len() && bytes[i] == 0x20u8 { i += 1u64 }
+    i
+}
+
+fn read_uint(bytes: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    let v = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c >= 0x30u8 && c <= 0x39u8 {
+            v = v * 10u64 + (c - 0x30u8).to_u64()
+            i += 1u64
+        } else { break }
+    }
+    (v, i)
+}
+
+fn gamma_byte(x: f32) -> u8 {
+    let c = if x > 1.0 { 1.0 } else { if x < 0.0 { 0.0 } else { x } }
+    let v = std.f32.pow(c, 0.45454544) * 255.0 + 0.5
+    if v > 255.0 { 255u8 } else { v.to_u32().to_u8() }
+}
+
+/// Decodes a Radiance HDR image to tightly packed RGBA8.
+pub fn decode_hdr(bytes: [u8]) -> image.Image fails { siv.decode.Failure } {
+    let n = bytes.len()
+    if n < 16u64 { fail .Failed { message: "the HDR file is too short" } }
+    if bytes[0] != 0x23u8 || bytes[1] != 0x3Fu8 { fail .Failed { message: "not a Radiance HDR file" } }
+    let at = 0u64
+    let saw_format = false
+    while at < n {
+        let line_start = at
+        while at < n && bytes[at] != 0x0Au8 { at += 1u64 }
+        if at >= n { fail .Failed { message: "the HDR header is truncated" } }
+        let len = at - line_start
+        at += 1u64
+        if len == 0u64 { break }
+        if len >= 7u64 && bytes[line_start] == 0x46u8 && bytes[line_start + 1u64] == 0x4Fu8 && bytes[line_start + 2u64] == 0x52u8 && bytes[line_start + 3u64] == 0x4Du8 && bytes[line_start + 4u64] == 0x41u8 && bytes[line_start + 5u64] == 0x54u8 && bytes[line_start + 6u64] == 0x3Du8 {
+            saw_format = true
+        }
+    }
+    if !saw_format { fail .Failed { message: "the HDR file has no FORMAT line" } }
+    if at >= n { fail .Failed { message: "the HDR resolution line is missing" } }
+    let p = siv.hdr.skip_spaces(bytes, at)
+    if p >= n { fail .Failed { message: "the HDR resolution line is truncated" } }
+    let y_negative = bytes[p] == 0x2Du8
+    p += 1u64
+    if p >= n || (bytes[p] != 0x59u8 && bytes[p] != 0x58u8) { fail .Failed { message: "bad HDR resolution line" } }
+    p += 1u64
+    p = siv.hdr.skip_spaces(bytes, p)
+    let (first, p2) = siv.hdr.read_uint(bytes, p)
+    p = siv.hdr.skip_spaces(bytes, p2)
+    if p >= n { fail .Failed { message: "bad HDR resolution line" } }
+    if bytes[p] != 0x2Bu8 && bytes[p] != 0x2Du8 { fail .Failed { message: "bad HDR resolution line" } }
+    p += 1u64
+    if p >= n || (bytes[p] != 0x58u8 && bytes[p] != 0x59u8) { fail .Failed { message: "bad HDR resolution line" } }
+    p += 1u64
+    p = siv.hdr.skip_spaces(bytes, p)
+    let (second, p3) = siv.hdr.read_uint(bytes, p)
+    p = p3
+    while p < n && bytes[p] != 0x0Au8 { p += 1u64 }
+    if p >= n { fail .Failed { message: "bad HDR resolution line" } }
+    p += 1u64
+    if first == 0u64 || second == 0u64 || first > 65535u64 || second > 65535u64 {
+        fail .Failed { message: "the HDR image has an unsupported size" }
+    }
+    // Either axis order is accepted; -Y rows come top-down.
+    let width = second.to_u32()
+    let height = first.to_u32()
+    let w64 = width.to_u64()
+    let total = w64 * height.to_u64() * 4u64
+    let rgbe: Vec<u8> = Vec.filled(total, 0u8)
+    let y = 0u64
+    while y < height.to_u64() {
+        let row = y * w64 * 4u64
+        if p + 4u64 > n { fail .Failed { message: "the HDR pixel data is truncated" } }
+        let rle = width >= 8u32 && width <= 32767u32 && bytes[p] == 2u8 && bytes[p + 1u64] == 2u8 && bytes[p + 2u64] < 128u8 && (((bytes[p + 2u64].to_u64() << 8u64) | bytes[p + 3u64].to_u64()) == w64)
+        if rle {
+            p += 4u64
+            let ch = 0u64
+            while ch < 4u64 {
+                let x = 0u64
+                while x < w64 {
+                    if p >= n { fail .Failed { message: "the HDR pixel data is truncated" } }
+                    let c = bytes[p]
+                    p += 1u64
+                    if c > 128u8 {
+                        let run = (c - 128u8).to_u64()
+                        if p >= n { fail .Failed { message: "the HDR pixel data is truncated" } }
+                        let v = bytes[p]
+                        p += 1u64
+                        let k = 0u64
+                        while k < run && x < w64 {
+                            rgbe[row + x * 4u64 + ch] = v
+                            x += 1u64
+                            k += 1u64
+                        }
+                    } else {
+                        let count = c.to_u64()
+                        let k = 0u64
+                        while k < count && x < w64 {
+                            if p >= n { fail .Failed { message: "the HDR pixel data is truncated" } }
+                            rgbe[row + x * 4u64 + ch] = bytes[p]
+                            p += 1u64
+                            x += 1u64
+                            k += 1u64
+                        }
+                    }
+                }
+                ch += 1u64
+            }
+        } else {
+            let need = w64 * 4u64
+            if p + need > n { fail .Failed { message: "the HDR pixel data is truncated" } }
+            let k = 0u64
+            while k < need {
+                rgbe[row + k] = bytes[p + k]
+                k += 1u64
+            }
+            p += need
+        }
+        y += 1u64
+    }
+    let pixels: Vec<u8> = Vec.filled(total, 255u8)
+    let count = width.to_u64() * height.to_u64()
+    let i = 0u64
+    while i < count {
+        let sy = i / w64
+        let dy = if y_negative { sy } else { height.to_u64() - 1u64 - sy }
+        let dx = i % w64
+        let si = i * 4u64
+        let di = (dy * w64 + dx) * 4u64
+        let e = rgbe[si + 3u64]
+        if e != 0u8 {
+            let f = std.f32.pow(2.0, e.to_f32() - 136.0)
+            pixels[di] = siv.hdr.gamma_byte((rgbe[si].to_f32() + 0.5) * f)
+            pixels[di + 1u64] = siv.hdr.gamma_byte((rgbe[si + 1u64].to_f32() + 0.5) * f)
+            pixels[di + 2u64] = siv.hdr.gamma_byte((rgbe[si + 2u64].to_f32() + 0.5) * f)
+        } else {
+            pixels[di] = 0u8
+            pixels[di + 1u64] = 0u8
+            pixels[di + 2u64] = 0u8
+        }
+        pixels[di + 3u64] = 255u8
+        i += 1u64
+    }
+    image.Image { w: width, h: height, pixels: move pixels }
+}
+
+fn header(width: str, height: str) -> str {
+    "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${height} +X ${width}\n"
+}
+
+test "flat rgbe pixels decode and tone map" {
+    let h = siv.hdr.header("3", "1")
+    let data: [u8; 12] = [128, 0, 0, 129, 0, 128, 0, 129, 0, 0, 0, 0]
+    // pixel 0 red, pixel 1 green (mantissa 128 at e 129), pixel 2 rgb 0,0,0 e 0 -> black
+    let file: Vec<u8> = []
+    file.push_str(h)
+    for b in data { file.push(b) }
+    let r: Result<image.Image, siv.decode.Failure> = try { .Ok(siv.hdr.decode_hdr(file)?) } catch { e => .Err(e) }
+    let img = match r { .Ok(i) => i, .Err(e) => { dbg(e); image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } } }
+    assert img.w == 3u32
+    assert img.h == 1u32
+    let p0 = img.pixels[0u64]
+    let p1 = img.pixels[1u64]
+    let p2 = img.pixels[2u64]
+    let p3 = img.pixels[3u64]
+    assert p0 == 255u8
+    assert p1 == 21u8
+    assert p2 == 21u8
+    assert p3 == 255u8
+    assert img.pixels[4u64] == 21u8 && img.pixels[5u64] == 255u8 && img.pixels[6u64] == 21u8
+    assert img.pixels[8u64] == 0u8 && img.pixels[9u64] == 0u8 && img.pixels[10u64] == 0u8 && img.pixels[11u64] == 255u8
+}
+
+test "rle scanlines decode" {
+    // width 8, height 2, both RLE: channel order r,g,b,e
+    let h = siv.hdr.header("8", "2")
+    let file: Vec<u8> = []
+    file.push_str(h)
+    // row 1: all (128,0,0,129): r run 8, g literal 8 zeros, b literal 8 zeros, e run 8
+    file.push(2u8); file.push(2u8); file.push(0u8); file.push(8u8)
+    file.push(136u8); file.push(128u8)
+    file.push(8u8); for b in 0..8u64 { file.push(0u8) }
+    file.push(8u8); for b in 0..8u64 { file.push(0u8) }
+    file.push(136u8); file.push(129u8)
+    // row 2: same
+    file.push(2u8); file.push(2u8); file.push(0u8); file.push(8u8)
+    file.push(136u8); file.push(128u8)
+    file.push(8u8); for b in 0..8u64 { file.push(0u8) }
+    file.push(8u8); for b in 0..8u64 { file.push(0u8) }
+    file.push(136u8); file.push(129u8)
+    let img = siv.hdr.decode_hdr(file) catch { _ => image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } }
+    assert img.w == 8u32 && img.h == 2u32
+    let last = (7u64 * 2u64 + 1u64) * 4u64
+    assert img.pixels[last] == 255u8 && img.pixels[last + 1u64] == 21u8
+}

@@ -1,0 +1,252 @@
+/// ZIP-based comic archives (.cbz): central directory scan, stored or deflated image entries.
+namespace siv.cbz
+
+fn le16(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) }
+
+fn le32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1u64].to_u64() << 8u64) | (bytes[at + 2u64].to_u64() << 16u64) | (bytes[at + 3u64].to_u64() << 24u64)
+}
+
+fn tag(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    at + 4u64 <= bytes.len() && bytes[at] == a && bytes[at + 1u64] == b && bytes[at + 2u64] == c && bytes[at + 3u64] == d
+}
+
+/// Whether the bytes start like a ZIP archive.
+pub fn is_zip(bytes: [u8]) -> bool {
+    siv.cbz.tag(bytes, 0u64, 0x50u8, 0x4Bu8, 0x03u8, 0x04u8) || siv.cbz.tag(bytes, 0u64, 0x50u8, 0x4Bu8, 0x05u8, 0x06u8) || siv.cbz.tag(bytes, 0u64, 0x50u8, 0x4Bu8, 0x07u8, 0x08u8)
+}
+
+pub struct Entry {
+    pub name: str
+    pub method: u32
+    pub comp_size: u64
+    pub uncomp_size: u64
+    pub local: u64
+}
+
+/// Whether an entry name names an image this viewer can decode.
+pub fn image_entry_name(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    if name.byte(name.len() - 1u64) == 47u8 { return false }
+    if name.starts_with("__MACOSX/") { return false }
+    if name.starts_with("._") || name.starts_with(".") { return false }
+    let ext = std.text.ascii_lower_str(std.path.extension(name) ?? "")
+    if ext == "png" || ext == "apng" || ext == "jpg" || ext == "jpeg" || ext == "jpe" || ext == "jfif" || ext == "gif" || ext == "webp" || ext == "bmp" || ext == "tif" || ext == "tiff" || ext == "tga" || ext == "qoi" || ext == "pnm" || ext == "ppm" || ext == "pgm" || ext == "pbm" || ext == "hdr" || ext == "dds" || ext == "ico" || ext == "jxl" { return true }
+    false
+}
+
+/// Returns the end-of-central-directory offset, or -1.
+pub fn find_eocd(bytes: [u8]) -> i64 {
+    let n = bytes.len()
+    if n < 22u64 { return -1i64 }
+    let i = n - 22u64
+    let scans = 0u64
+    loop {
+        if siv.cbz.tag(bytes, i, 0x50u8, 0x4Bu8, 0x05u8, 0x06u8) { return i.to_i64() }
+        if i == 0u64 || scans > 66000u64 { break }
+        i -= 1u64
+        scans += 1u64
+    }
+    -1i64
+}
+
+fn read_number(s: str, at: u64, n: u64) -> (u64, u64) {
+    let v = 0u64
+    let i = at
+    let digits = 0u64
+    while i < n && digits < 15u64 {
+        let c = s.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            v = v * 10u64 + (c - 48u8).to_u64()
+            i += 1u64
+            digits += 1u64
+        } else { break }
+    }
+    (v, i)
+}
+
+/// Natural ordering: digit runs compare by value, everything else by byte.
+pub fn name_less(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let i = 0u64
+    let j = 0u64
+    while i < na && j < nb {
+        let ca = a.byte(i)
+        let cb = b.byte(j)
+        if ca >= 48u8 && ca <= 57u8 && cb >= 48u8 && cb <= 57u8 {
+            let (va, ei) = siv.cbz.read_number(a, i, na)
+            let (vb, ej) = siv.cbz.read_number(b, j, nb)
+            if va != vb { return va < vb }
+            i = ei
+            j = ej
+        } else {
+            if ca != cb { return ca < cb }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    (na - i) < (nb - j)
+}
+
+/// The image entries of a ZIP comic archive, in natural name order.
+pub fn image_entries(bytes: [u8]) -> Vec<siv.cbz.Entry> {
+    let out: Vec<siv.cbz.Entry> = []
+    let eocd = siv.cbz.find_eocd(bytes)
+    if eocd < 0i64 { return out }
+    let e = eocd.to_u64()
+    if e + 22u64 > bytes.len() { return out }
+    let total = siv.cbz.le16(bytes, e + 10u64).to_u64()
+    let cd_size = siv.cbz.le32(bytes, e + 12u64)
+    let cd_off = siv.cbz.le32(bytes, e + 16u64)
+    if cd_off + cd_size > bytes.len() { return out }
+    let end = cd_off + cd_size
+    let at = cd_off
+    let count = 0u64
+    while at + 46u64 <= end && count < total {
+        if !siv.cbz.tag(bytes, at, 0x50u8, 0x4Bu8, 0x01u8, 0x02u8) { break }
+        let method = siv.cbz.le16(bytes, at + 10u64)
+        let comp = siv.cbz.le32(bytes, at + 20u64)
+        let uncomp = siv.cbz.le32(bytes, at + 24u64)
+        let name_len = siv.cbz.le16(bytes, at + 28u64).to_u64()
+        let extra_len = siv.cbz.le16(bytes, at + 30u64).to_u64()
+        let comment_len = siv.cbz.le16(bytes, at + 32u64).to_u64()
+        let local = siv.cbz.le32(bytes, at + 42u64)
+        if at + 46u64 + name_len > end { break }
+        let raw: [u8] = bytes[at + 46u64..at + 46u64 + name_len]
+        let name = std.text.from_utf8_slice(raw) catch { _ => "" }
+        if siv.cbz.image_entry_name(name) {
+            out.push(siv.cbz.Entry { name: name, method: method, comp_size: comp, uncomp_size: uncomp, local: local })
+        }
+        at += 46u64 + name_len + extra_len + comment_len
+        count += 1u64
+    }
+    // Insertion sort keeps the natural order without a fallible comparator API.
+    let i = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 {
+            let less = siv.cbz.name_less(out[j].name, out[j - 1u64].name)
+            if !less { break }
+            out.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// The uncompressed bytes of one archive entry.
+pub fn entry_data(bytes: [u8], en: siv.cbz.Entry) -> Option<Vec<u8>> {
+    let at = en.local
+    if at + 30u64 > bytes.len() { return .None }
+    if !siv.cbz.tag(bytes, at, 0x50u8, 0x4Bu8, 0x03u8, 0x04u8) { return .None }
+    let name_len = siv.cbz.le16(bytes, at + 26u64).to_u64()
+    let extra_len = siv.cbz.le16(bytes, at + 28u64).to_u64()
+    let start = at + 30u64 + name_len + extra_len
+    if start + en.comp_size > bytes.len() { return .None }
+    let data: [u8] = bytes[start..start + en.comp_size]
+    if en.method == 0u32 { return .Some(data.to_vec()) }
+    if en.method == 8u32 {
+        let cap = if en.uncomp_size == 0u64 || en.uncomp_size > 268435456u64 { 268435456u64 } else { en.uncomp_size }
+        let out: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate_raw(data, cap)?) } catch { _ => .None }
+        return out
+    }
+    .None
+}
+
+// --- test helpers: a tiny ZIP writer ---
+fn put16(mut v: Vec<u8>, x: u32) { v.push((x & 0xFFu32).to_u8()); v.push(((x >> 8u32) & 0xFFu32).to_u8()) }
+
+fn put32(mut v: Vec<u8>, x: u64) {
+    v.push((x & 0xFFu64).to_u8()); v.push(((x >> 8u64) & 0xFFu64).to_u8()); v.push(((x >> 16u64) & 0xFFu64).to_u8()); v.push(((x >> 24u64) & 0xFFu64).to_u8())
+}
+
+fn zip_with(entries: Vec<(str, Vec<u8>, bool)>) -> Vec<u8> {
+    // each entry: (name, data, deflate?)
+    let count = entries.len().to_u32()
+    let out: Vec<u8> = []
+    let central: Vec<u8> = []
+    for e in entries {
+        let name = e.0
+        let data = e.1
+        let deflate = e.2
+        let payload = if deflate { std.compress.deflate.deflate(data) } else { data }
+        let method = if deflate { 8u32 } else { 0u32 }
+        let local_at = out.len()
+        out.push(0x50u8); out.push(0x4Bu8); out.push(0x03u8); out.push(0x04u8)
+        siv.cbz.put16(mut out, 20u32)
+        siv.cbz.put16(mut out, 0u32)
+        siv.cbz.put16(mut out, method)
+        siv.cbz.put16(mut out, 0u32)
+        siv.cbz.put16(mut out, 0u32)
+        siv.cbz.put32(mut out, 0u64)
+        siv.cbz.put32(mut out, payload.len())
+        siv.cbz.put32(mut out, data.len())
+        siv.cbz.put16(mut out, name.len().to_u32())
+        siv.cbz.put16(mut out, 0u32)
+        out.push_str(name)
+        out.push_bytes(payload)
+        central.push(0x50u8); central.push(0x4Bu8); central.push(0x01u8); central.push(0x02u8)
+        siv.cbz.put16(mut central, 20u32); siv.cbz.put16(mut central, 20u32)
+        siv.cbz.put16(mut central, 0u32); siv.cbz.put16(mut central, method)
+        siv.cbz.put16(mut central, 0u32); siv.cbz.put16(mut central, 0u32)
+        siv.cbz.put32(mut central, 0u64)
+        siv.cbz.put32(mut central, payload.len())
+        siv.cbz.put32(mut central, data.len())
+        siv.cbz.put16(mut central, name.len().to_u32())
+        siv.cbz.put16(mut central, 0u32); siv.cbz.put16(mut central, 0u32)
+        siv.cbz.put16(mut central, 0u32); siv.cbz.put16(mut central, 0u32)
+        siv.cbz.put32(mut central, 0u64)
+        siv.cbz.put32(mut central, local_at)
+        central.push_str(name)
+    }
+    let cd_at = out.len()
+    out.push_bytes(central)
+    out.push(0x50u8); out.push(0x4Bu8); out.push(0x05u8); out.push(0x06u8)
+    siv.cbz.put16(mut out, 0u32); siv.cbz.put16(mut out, 0u32)
+    siv.cbz.put16(mut out, count); siv.cbz.put16(mut out, count)
+    siv.cbz.put32(mut out, central.len())
+    siv.cbz.put32(mut out, cd_at)
+    siv.cbz.put16(mut out, 0u32)
+    out
+}
+
+fn solid_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let px: Vec<u8> = []
+    let n = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < n { px.push(r); px.push(g); px.push(b); px.push(255u8); i += 1u64 }
+    image.png_encode(image.Image { w: w, h: h, pixels: move px }) catch { _ => Vec.new() }
+}
+
+test "zip comic archive lists images in natural order and extracts them" {
+    let a = siv.cbz.solid_png(2u32, 2u32, 255u8, 0u8, 0u8)
+    let b = siv.cbz.solid_png(2u32, 2u32, 0u8, 255u8, 0u8)
+    let c = siv.cbz.solid_png(2u32, 2u32, 0u8, 0u8, 255u8)
+    let a_len = a.len()
+    let b_len = b.len()
+    let entries: Vec<(str, Vec<u8>, bool)> = []
+    entries.push(("page10.png", c, true))
+    let note: Vec<u8> = []
+    note.push(104u8); note.push(105u8)
+    entries.push(("notes.txt", note, false))
+    entries.push(("page2.png", a, false))
+    entries.push(("page1.png", b, true))
+    let file = siv.cbz.zip_with(entries)
+    assert siv.cbz.is_zip(file)
+    let found = siv.cbz.image_entries(file)
+    assert found.len() == 3u64
+    assert found[0u64].name == "page1.png"
+    assert found[1u64].name == "page2.png"
+    assert found[2u64].name == "page10.png"
+    // stored entry
+    let d2 = siv.cbz.entry_data(file, found[1u64]) ?? Vec.new()
+    assert d2.len() == a_len
+    // deflated entry
+    let d1 = siv.cbz.entry_data(file, found[0u64]) ?? Vec.new()
+    assert d1.len() == b_len
+    let img = image.decode(d1, image.Caps.default()) catch { _ => image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } }
+    assert img.w == 2u32 && img.h == 2u32
+    assert img.pixels[0u64] == 0u8 && img.pixels[1u64] == 255u8 && img.pixels[2u64] == 0u8
+}

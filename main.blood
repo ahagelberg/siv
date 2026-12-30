@@ -1,0 +1,1584 @@
+/// simple-image-viewer in Blood: state (`App`), messages (`Msg`), pure transitions (`on`),
+/// side effects before each frame (`sync_window`) and the `draw` function.
+namespace siv
+
+@derive(Copy, Eq)
+pub enum Win {
+    Main
+}
+
+/// libc environment control: the window runs on XWayland (.X11) by default, like the original,
+/// so window positioning works; pass --wayland to keep the native Wayland backend.
+/// Sibling-window XDND support (vendor/xdnd.c): the UI toolkit has no file-drop API.
+pub extern service Xdnd {
+    fn init() -> i32 = "siv_xdnd_init"
+    fn poll(@ptr mut out: [u8], cap: i32) -> i32 = "siv_xdnd_poll"
+}
+
+pub extern service LibcEnv {
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"
+}
+
+fn use_xwayland() needs { siv.LibcEnv, std.mem.Arena } {
+    let name: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str("WAYLAND_DISPLAY")?) } catch { _ => .None }
+    match name {
+        .Some(c) => { let _ = siv.LibcEnv.unsetenv(c) }
+        .None => {}
+    }
+}
+
+@derive(Copy)
+pub enum Msg {
+    Space
+    Enter
+    Escape
+    Next
+    PrevPage
+    Back
+    NextFile
+    PrevFile
+    Random
+    RotateRight
+    RotateLeft
+    ToggleFit
+    ResetZoom
+    ZoomIn
+    ZoomOut
+    TogglePlay
+    PanLeft
+    PanRight
+    PanUp
+    PanDown
+    Wheel { notches: f32, ax: f32, ay: f32 }
+    OpenFile
+    SaveFile
+    CopyImage
+    DeleteKey
+    ShowInfo
+    ShowHelp
+    ShowAbout
+    ShowSettings
+    ConfirmDelete
+    RenameAccepted
+    CancelDialog
+    FlipWrap
+    FlipRecursive
+    FlipSizeToImage
+    FlipStartPosition
+    FlipScaleMode
+    RegisterDefault
+    Poll
+    ToggleMenu { which: u8 }
+    HoverMenu { which: u8 }
+    CloseMenu
+    Quit
+}
+
+const APP_NAME: str = "simple-image-viewer"
+const WHEEL_ZOOM_STEP: f32 = 1.1
+const WHEEL_POINTS_PER_NOTCH: f32 = 40.0
+const MAX_WHEEL_NOTCHES: f32 = 3.0
+const PAN_STEP_RATIO: f32 = 0.15
+const WINDOW_MONITOR_RATIO: f32 = 0.92
+const MIN_WINDOW_SIZE: f32 = 150.0
+const CHROME_HEIGHT: f32 = 44.0
+const POS_SETTLE_NS: u64 = 300000000
+const POS_APPLY_DELAY_NS: u64 = 250000000
+const POS_RESIZE_DELAY_NS: u64 = 200000000
+const POS_GRACE_NS: u64 = 600000000
+const MENU_BAR_H: f32 = 32.0
+const MENU_PANEL_W: f32 = 250.0
+const PERCENT: f32 = 100.0
+const XDG_MIME: str = "xdg-mime"
+const DESKTOP_FILE: str = "simple-image-viewer.desktop"
+const MIME_TYPES: str = "image/png\nimage/jpeg\nimage/gif\nimage/webp\nimage/bmp\nimage/tiff\nimage/svg+xml\napplication/pdf\n"
+
+const HELP_KEYS: [str; 21] = [
+    "Space / Right / PgDn", "PgUp", "Left / Backspace / P", "N", "Enter", "Esc", "Shift+R / Shift+L", "R", "F", "0",
+    "+ / -", "Left / Right", "Up / Down", "Mouse wheel", "S", "Ctrl+O", "Ctrl+S", "Ctrl+C", "Delete", "Ctrl+I", "Ctrl+,",
+]
+const HELP_ACTS: [str; 21] = [
+    "next page, then next file", "previous page, then previous file", "back to the image shown before this one",
+    "next file", "toggle fullscreen", "close dialog, else quit", "rotate right / left",
+    "jump to a random image in the list", "toggle fit to window", "back to the default scale",
+    "zoom in / out", "step back / step forward", "pan a zoomed image", "zoom around the cursor", "play / pause animation",
+    "open a file", "save a copy as", "copy the image to the clipboard", "delete the current file, after confirmation",
+    "show information about the image", "open settings",
+]
+
+pub struct App {
+    playlist: siv.playlist.Playlist = siv.playlist.Playlist {}
+    view: siv.view.ViewState = siv.view.ViewState {}
+    rotation: siv.rotate.Rotation = siv.rotate.Rotation.None
+    settings: siv.settings.Settings = siv.settings.Settings {}
+    history: siv.history.History = siv.history.History {}
+    random: siv.rand.Random = siv.rand.Random {}
+    // The image on screen.
+    decoded: siv.decode.Decoded = siv.decode.Decoded {}
+    has_image: bool = false
+    loaded_path: str = ""
+    loaded_page: u64 = 0
+    error_text: str = ""
+    frame: u64 = 0
+    frame_since_ns: u64 = 0
+    playing: bool = true
+    // Uploaded texture and the buffer composed for it.
+    compose_buf: Vec<u8> = []
+    image_id: ui.ImageId = ui.ImageId { raw: 0u32 }
+    composed_tag: str = ""
+    vw: u32 = 800
+    vh: u32 = 600
+    // Window chrome.
+    title: str = ""
+    sized_for: str = ""
+    fullscreen: bool = false
+    // Intents the sync step performs (they need the filesystem or the desktop).
+    want_load: bool = true
+    want_scan: bool = false
+    want_save_settings: bool = false
+    want_open_picker: bool = false
+    want_save_picker: bool = false
+    want_delete_path: Option<str> = .None
+    want_rename: Option<siv.formats.RenameOffer> = .None
+    want_info: bool = false
+    want_register_default: bool = false
+    // Overlays.
+    notice: str = ""
+    pending_delete: Option<str> = .None
+    pending_rename: Option<siv.formats.RenameOffer> = .None
+    rename_declined: Vec<str> = []
+    checked_ext_for: str = ""
+    show_help: bool = false
+    show_about: bool = false
+    show_settings: bool = false
+    show_info: bool = false
+    info_lines: Vec<str> = []
+    status_note: str = ""
+    /// Open menu-bar dropdown: 0 none, 1 File, 2 View, 3 Image, 4 Options, 5 Help.
+    menu: u8 = 0u8
+    // Window placement: deferred apply after startup/resize, then settle-tracked moves.
+    pos_want_apply: bool = true
+    pos_apply_at_ns: u64 = 0u64
+    pos_grace_until_ns: u64 = 0u64
+    pending_pos: Option<siv.settings.Point2> = .None
+    pending_since_ns: u64 = 0u64
+    xdnd_ready: bool = false
+    xdnd_tries: u8 = 0u8
+}
+
+pub fn App.new() -> siv.App { siv.App {} }
+
+fn App.set_notice(mut s: siv.App, text: str) {
+    s.notice = text.clone()
+}
+
+fn App.image_size(s: siv.App) -> (f32, f32) {
+    (s.decoded.native_w.to_f32(), s.decoded.native_h.to_f32())
+}
+
+fn App.viewport(s: siv.App) -> (f32, f32) {
+    (s.vw.to_f32(), s.vh.to_f32())
+}
+
+fn App.zoom_percent(s: siv.App) -> u64 {
+    if !s.has_image { return 100u64 }
+    let (iw, ih) = s.image_size()
+    let (vw, vh) = s.viewport()
+    let z = s.view.zoom(iw, ih, vw, vh) * PERCENT
+    (z + 0.5).to_u64()
+}
+
+fn App.record_visit(mut s: siv.App) {
+    match s.playlist.current() {
+        .Some(path) => {
+            let page = s.playlist.position().page
+            s.history.record(siv.history.Visit.new(path, page))
+        }
+        .None => {}
+    }
+}
+
+/// Runs after the cursor moved to another image or page.
+fn App.position_changed(mut s: siv.App) {
+    s.frame = 0
+    s.frame_since_ns = 0
+    s.rotation = siv.rotate.Rotation.None
+    s.view = siv.view.ViewState.initial(s.settings.initial_mode())
+    s.error_text = ""
+    s.want_load = true
+    s.record_visit()
+}
+
+/// Replaces the playlist with the opened path, starting a fresh history.
+fn App.open_path(mut s: siv.App, path: str) needs { std.sys.Fs } {
+    s.playlist = siv.playlist.from_path(path)
+    s.has_image = false
+    s.decoded = siv.decode.Decoded {}
+    s.error_text = ""
+    s.notice = ""
+    s.rotation = siv.rotate.Rotation.None
+    s.view = siv.view.ViewState.initial(s.settings.initial_mode())
+    s.frame = 0
+    s.frame_since_ns = 0
+    s.history = siv.history.History.new()
+    s.sized_for = ""
+    s.record_visit()
+    s.want_load = true
+    s.want_scan = s.settings.browsing.recursive
+}
+
+fn App.jump_random(mut s: siv.App) -> bool {
+    let file = s.random.next_other(s.playlist.file_count(), s.playlist.position().file) ?? 999999u64
+    if file > 999998u64 { return false }
+    s.playlist.jump_to_file(file)
+}
+
+/// Backtracks to the image shown before the current one, skipping files that are gone.
+fn App.history_back(mut s: siv.App) -> bool {
+    loop {
+        let target = match s.history.previous() {
+            .Some(t) => t
+            .None => return false
+        }
+        s.history.commit_previous()
+        if s.playlist.jump_to_path(target.path, target.page) {
+            s.position_changed()
+            return true
+        }
+    }
+    false
+}
+
+fn App.pan_zoom_center(s: siv.App) -> (f32, f32) {
+    (s.vw.to_f32() / 2.0, s.vh.to_f32() / 2.0)
+}
+
+fn confirm_delete(mut s: siv.App) {
+    match s.pending_delete.clone() {
+        .Some(path) => {
+            s.pending_delete = .None
+            s.want_delete_path = .Some(path)
+        }
+        .None => {}
+    }
+}
+
+fn accept_rename(mut s: siv.App) {
+    match s.pending_rename.clone() {
+        .Some(offer) => {
+            s.pending_rename = .None
+            s.want_rename = .Some(offer)
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------- transitions
+
+pub fn on(mut s: siv.App, move msg: siv.Msg, mut cmds: ui.Cmds<siv.Msg>) {
+    let keep_open = match msg {
+        .ToggleMenu { which: _ } => true
+        .HoverMenu { which: _ } => true
+        .CloseMenu => true
+        .Poll => true
+        _ => false
+    }
+    if !keep_open { s.menu = 0u8 }
+    match move msg {
+        .ToggleMenu { which } => {
+            s.menu = if s.menu == which { 0u8 } else { which }
+        }
+        .HoverMenu { which } => {
+            if s.menu != 0u8 && s.menu != which { s.menu = which }
+        }
+        .CloseMenu => { s.menu = 0u8 }
+        .Poll => {}
+        .Quit => { cmds.quit() }
+        .Next => {
+            if s.playlist.step(true, s.settings.browsing.wrap) { s.position_changed() }
+        }
+        .PrevPage => {
+            if s.playlist.step(false, s.settings.browsing.wrap) { s.position_changed() }
+        }
+        .Back => {
+            if !s.history_back() {
+                if s.playlist.step(false, s.settings.browsing.wrap) {
+                    s.history = siv.history.History.new()
+                    s.position_changed()
+                }
+            }
+        }
+        .NextFile => {
+            if s.playlist.step_file(true, s.settings.browsing.wrap) { s.position_changed() }
+        }
+        .PrevFile => {
+            if !s.history_back() {
+                if s.playlist.step_file(false, s.settings.browsing.wrap) {
+                    s.history = siv.history.History.new()
+                    s.position_changed()
+                }
+            }
+        }
+        .Random => {
+            if s.jump_random() { s.position_changed() }
+        }
+        .RotateRight => {
+            s.rotation = s.rotation.clockwise()
+            if s.has_image { s.decoded.rotate(siv.rotate.Rotation.Right90) }
+            s.view.reset_pan()
+        }
+        .RotateLeft => {
+            s.rotation = s.rotation.counter_clockwise()
+            if s.has_image { s.decoded.rotate(siv.rotate.Rotation.Right270) }
+            s.view.reset_pan()
+        }
+        .ToggleFit => { s.view.toggle_fit() }
+        .ResetZoom => { s.view = siv.view.ViewState.initial(s.settings.initial_mode()) }
+        .TogglePlay => { s.playing = !s.playing }
+        .ZoomIn => {
+            if s.has_image {
+                let (iw, ih) = s.image_size()
+                let (cx, cy) = s.pan_zoom_center()
+                s.view.zoom_step(true, cx, cy, iw, ih, s.vw.to_f32(), s.vh.to_f32())
+            }
+        }
+        .ZoomOut => {
+            if s.has_image {
+                let (iw, ih) = s.image_size()
+                let (cx, cy) = s.pan_zoom_center()
+                s.view.zoom_step(false, cx, cy, iw, ih, s.vw.to_f32(), s.vh.to_f32())
+            }
+        }
+        .PanLeft => {
+            if s.has_image {
+                let (iw, ih) = s.image_size()
+                let dx = s.vw.to_f32() * PAN_STEP_RATIO
+                s.view.pan_by(dx, 0.0, iw, ih, s.vw.to_f32(), s.vh.to_f32())
+            }
+        }
+        .PanRight => {
+            if s.has_image {
+                let (iw, ih) = s.image_size()
+                let dx = s.vw.to_f32() * PAN_STEP_RATIO
+                s.view.pan_by(0.0 - dx, 0.0, iw, ih, s.vw.to_f32(), s.vh.to_f32())
+            }
+        }
+        .PanUp => {
+            if s.has_image {
+                let (iw, ih) = s.image_size()
+                let dy = s.vh.to_f32() * PAN_STEP_RATIO
+                s.view.pan_by(0.0, dy, iw, ih, s.vw.to_f32(), s.vh.to_f32())
+            }
+        }
+        .PanDown => {
+            if s.has_image {
+                let (iw, ih) = s.image_size()
+                let dy = s.vh.to_f32() * PAN_STEP_RATIO
+                s.view.pan_by(0.0, 0.0 - dy, iw, ih, s.vw.to_f32(), s.vh.to_f32())
+            }
+        }
+        .Wheel { notches, ax, ay } => {
+            if s.has_image {
+                let (iw, ih) = s.image_size()
+                let n = if notches > MAX_WHEEL_NOTCHES { MAX_WHEEL_NOTCHES } else { if notches < 0.0 - MAX_WHEEL_NOTCHES { 0.0 - MAX_WHEEL_NOTCHES } else { notches } }
+                let factor = std.f32.pow(WHEEL_ZOOM_STEP, n)
+                s.view.zoom_wheel(factor, ax, ay, iw, ih, s.vw.to_f32(), s.vh.to_f32())
+            }
+        }
+        .OpenFile => { s.want_open_picker = true }
+        .SaveFile => { s.want_save_picker = true }
+        .CopyImage => { s.notice = "Copying images to the clipboard is not available in the Blood build" }
+        .DeleteKey => {
+            if s.playlist.current() is .Some(path) { s.pending_delete = .Some(path.clone()) }
+        }
+        .ShowInfo => {
+            if s.show_info { s.show_info = false } else { s.want_info = true }
+        }
+        .ShowHelp => { s.show_help = !s.show_help }
+        .ShowAbout => { s.show_about = !s.show_about }
+        .ShowSettings => { s.show_settings = !s.show_settings }
+        .ConfirmDelete => { siv.confirm_delete(mut s) }
+        .RenameAccepted => { siv.accept_rename(mut s) }
+        .CancelDialog => {
+            let declined = match s.pending_rename {
+                .Some(offer) => offer.from.clone()
+                .None => ""
+            }
+            if declined.len() > 0u64 { s.rename_declined.push(declined) }
+            s.pending_delete = .None
+            s.pending_rename = .None
+        }
+        .FlipWrap => {
+            s.settings.browsing.wrap = !s.settings.browsing.wrap
+            s.want_save_settings = true
+        }
+        .FlipRecursive => {
+            s.settings.browsing.recursive = !s.settings.browsing.recursive
+            s.want_save_settings = true
+            s.want_scan = true
+        }
+        .FlipSizeToImage => {
+            s.settings.window.size_to_image = !s.settings.window.size_to_image
+            s.want_save_settings = true
+            s.sized_for = ""
+        }
+        .FlipStartPosition => {
+            s.settings.window.start_position = if s.settings.window.start_position == "remembered" { "upper-left" } else { "remembered" }
+            s.want_save_settings = true
+            s.pos_want_apply = true
+            s.pos_apply_at_ns = 0u64
+            s.pending_pos = .None
+        }
+        .FlipScaleMode => {
+            s.settings.viewing.scale_mode = if s.settings.viewing.scale_mode == "fit-to-window" { "original-size" } else { "fit-to-window" }
+            s.want_save_settings = true
+            s.view = siv.view.ViewState.initial(s.settings.initial_mode())
+        }
+        .RegisterDefault => { s.want_register_default = true }
+        .Space => {
+            if s.pending_delete is .Some(_) {
+                siv.confirm_delete(mut s)
+            } else if s.pending_rename is .Some(_) {
+                siv.accept_rename(mut s)
+            } else if s.playlist.step(true, s.settings.browsing.wrap) {
+                s.position_changed()
+            }
+        }
+        .Enter => {
+            if s.pending_delete is .Some(_) {
+                siv.confirm_delete(mut s)
+            } else if s.pending_rename is .Some(_) {
+                siv.accept_rename(mut s)
+            } else if s.show_info || s.show_help || s.show_about || s.show_settings {
+                s.show_info = false
+                s.show_help = false
+                s.show_about = false
+                s.show_settings = false
+            } else {
+                s.fullscreen = !s.fullscreen
+                if s.fullscreen {
+                    s.view = siv.view.ViewState.initial(s.settings.initial_mode())
+                }
+                cmds.fullscreen()
+            }
+        }
+        .Escape => {
+            if s.menu != 0u8 {
+                s.menu = 0u8
+            } else if s.show_info {
+                s.show_info = false
+            } else if s.pending_delete is .Some(_) {
+                s.pending_delete = .None
+            } else if s.pending_rename is .Some(_) {
+                let declined = match s.pending_rename {
+                    .Some(offer) => offer.from.clone()
+                    .None => ""
+                }
+                if declined.len() > 0u64 { s.rename_declined.push(declined) }
+                s.pending_rename = .None
+            } else if s.show_settings {
+                s.show_settings = false
+            } else if s.show_help {
+                s.show_help = false
+            } else if s.show_about {
+                s.show_about = false
+            } else {
+                cmds.quit()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- sync (side effects)
+
+fn App.compose_tag(s: siv.App) -> str {
+    "${s.loaded_path}|${s.loaded_page}|${s.loaded_path.len()}|${s.rotation}|${s.frame}|${s.vw}|${s.vh}|${s.view.mode}|${s.view.pan_x}|${s.view.pan_y}"
+}
+
+fn App.title_text(s: siv.App) -> str {
+    let path = match s.playlist.current() {
+        .Some(p) => p
+        .None => return APP_NAME
+    }
+    let name = std.path.file_name(path) ?? path
+    if !s.has_image { return name }
+    let pages = s.decoded.page_count
+    let head = if pages > 1u64 { "${name}  ${s.playlist.position().page + 1u64}/${pages}" } else { name }
+    "${head}  ${s.decoded.native_w}x${s.decoded.native_h}  ${s.zoom_percent()}%"
+}
+
+fn App.status_text(s: siv.App) -> str {
+    if s.notice.len() > 0u64 { return s.notice.clone() }
+    if s.status_note.len() > 0u64 { return s.status_note.clone() }
+    let path = match s.playlist.current() {
+        .Some(p) => p
+        .None => return "No image open",
+    }
+    let name = std.path.file_name(path) ?? path
+    let idx = s.playlist.position().file + 1u64
+    let total = s.playlist.file_count()
+    if !s.has_image { return "${name}  ${idx}/${total}" }
+    let zoom = s.zoom_percent()
+    let state = if s.decoded.is_animated() { if s.playing { "playing" } else { "paused" } } else { "still" }
+    "${name}  ${idx}/${total}  ${s.decoded.native_w}x${s.decoded.native_h}  ${zoom}%  ${state}"
+}
+
+fn failure_text_for(e: siv.decode.Failure) -> str {
+    match e {
+        .Failed { message } => message.clone()
+    }
+}
+
+/// Takes the logical viewport (from the layout the frame draws into) as the compose size.
+fn App.apply_viewport(mut s: siv.App, vpw: f32, vph: f32) {
+    let nvw = vpw.to_u32()
+    let nvh = vph.to_u32()
+    if nvw >= 1u32 && nvh >= 1u32 {
+        if nvw != s.vw || nvh != s.vh {
+            s.vw = nvw
+            s.vh = nvh
+        }
+    }
+}
+
+/// Programmatic resizes do not come back as Resize events, so the scene viewport is synced here.
+fn apply_scene_viewport(mut sess: ui.Session<siv.Msg>, w_pt: f32, h_pt: f32) {
+    let nw = ui.nonneg_f32(w_pt)
+    let nh = ui.nonneg_f32(h_pt)
+    if sess.scene.slab.v.vw == nw && sess.scene.slab.v.vh == nh { return }
+    sess.scene.slab.v.vw = nw
+    sess.scene.slab.v.vh = nh
+    if sess.scene.slab.v.reads_viewport {
+        sess.scene.staged = false
+        sess.scene.pending = sess.scene.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+    } else {
+        sess.scene.pending = sess.scene.pending.join(ui.engine.FrameKind.Relayout)
+    }
+    sess.dirty = true
+}
+
+/// Records a settled window position: a value observed unchanged for `POS_SETTLE_NS` is
+/// remembered. Returns true when `settings.window.last_position` changed.
+/// Where the window should first appear: remembered last position, or the upper-left corner.
+fn startup_origin(s: siv.App) -> Option<ui.app.Point> {
+    if s.settings.window.start_position == "remembered" {
+        match s.settings.window.last_position {
+            .Some(p) => .Some(ui.app.Point { x: p.x, y: p.y })
+            .None => .None
+        }
+    } else {
+        .Some(ui.app.Point { x: 0.0, y: 0.0 })
+    }
+}
+
+/// The window spec the runner opens with: the startup size and the initial origin, so the
+/// window is positioned before its first map instead of appearing at the WM's default spot.
+fn window_spec(s: siv.App, origin: Option<ui.app.Point>) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: ui.app.WindowKind.Standard { initial_size: ui.Size { w: s.vw.to_f32(), h: s.vh.to_f32() }, initial_origin: origin } }
+}
+
+/// Decodes the first image before the window opens, so it opens at the right size already.
+fn App.preload_startup(mut s: siv.App) needs { std.sys.Fs, std.sys.Env, siv.jxl.LibJxl, siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.mem.Arena } {
+    s.want_load = false
+    let cur: Option<str> = s.playlist.current()
+    match cur {
+        .Some(path) => {
+            let page = s.playlist.position().page
+            let rr: Result<siv.decode.Decoded, siv.decode.Failure> = try { .Ok(siv.decode.decode_file(path, page)?) } catch { e => .Err(e) }
+            match rr {
+                .Ok(d) => {
+                    s.playlist.set_page_count_for(path, d.page_count)
+                    s.decoded = move d
+                    s.has_image = true
+                    s.loaded_path = path.clone()
+                    s.loaded_page = page
+                    s.error_text = ""
+                    s.frame = 0
+                    s.frame_since_ns = 0
+                    s.rotation = siv.rotate.Rotation.None
+                    // Tentative window size (the first sync refines it with the real monitor).
+                    let native_w = s.decoded.native_w.to_f32()
+                    let native_h = s.decoded.native_h.to_f32()
+                    let avail_w = 1920.0 * WINDOW_MONITOR_RATIO
+                    let avail_h = 1080.0 * WINDOW_MONITOR_RATIO - CHROME_HEIGHT
+                    let fit_w = avail_w / (if native_w > 1.0 { native_w } else { 1.0 })
+                    let fit_h = avail_h / (if native_h > 1.0 { native_h } else { 1.0 })
+                    let fit = if fit_w < fit_h { fit_w } else { fit_h }
+                    let capped = if fit < 1.0 { fit } else { 1.0 }
+                    let pane_w = native_w * capped
+                    let pane_h = native_h * capped
+                    s.vw = (if pane_w < MIN_WINDOW_SIZE { MIN_WINDOW_SIZE } else { pane_w }).to_u32()
+                    s.vh = (if pane_h < MIN_WINDOW_SIZE { MIN_WINDOW_SIZE } else { pane_h + CHROME_HEIGHT }).to_u32()
+                }
+                .Err(e) => {
+                    s.error_text = failure_text_for(e)
+                    s.loaded_path = path.clone()
+                    s.loaded_page = page
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+fn App.note_position(mut s: siv.App, x: f32, y: f32, now_ns: u64) -> bool {
+    let cur = siv.settings.Point2 { x: x, y: y }
+    let same_as_last = match s.settings.window.last_position {
+        .Some(p) => p.x == cur.x && p.y == cur.y
+        .None => false
+    }
+    if same_as_last {
+        s.pending_pos = .None
+        return false
+    }
+    let same_as_pending = match s.pending_pos {
+        .Some(p) => p.x == cur.x && p.y == cur.y
+        .None => false
+    }
+    if !same_as_pending {
+        s.pending_pos = .Some(cur)
+        s.pending_since_ns = now_ns
+        return false
+    }
+    if now_ns >= s.pending_since_ns + POS_SETTLE_NS {
+        s.settings.window.last_position = .Some(cur)
+        s.pending_pos = .None
+        return true
+    }
+    false
+}
+
+fn extension_of(path: str) -> str {
+    std.text.ascii_lower_str(std.path.extension(path) ?? "")
+}
+
+fn App.read_header(s: siv.App, path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, 1024u64)? } catch { _ => return Vec.new() }
+    bytes.view_of().to_vec()
+}
+
+fn App.info_lines_for(s: siv.App, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let name = std.path.file_name(path) ?? path
+    lines.push("File: ${name}")
+    lines.push("Path: ${path}")
+    if s.has_image {
+        lines.push("Size: ${s.decoded.native_w} x ${s.decoded.native_h} pixels")
+        lines.push("Pages: ${s.decoded.page_count}")
+        lines.push("Frames: ${s.decoded.frames.len()}")
+    }
+    let ext = extension_of(path)
+    if ext.len() > 0u64 { lines.push("Type: .${ext}") }
+    let stat: Option<std.sys.Stat> = try { Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?) } catch { _ => Option<std.sys.Stat>.None }
+    match stat {
+        .Some(st) => { lines.push("Bytes: ${st.len}") }
+        .None => {}
+    }
+    lines
+}
+
+fn App.scan_around(mut s: siv.App) needs { std.sys.Fs } {
+    let path = match s.playlist.current() {
+        .Some(p) => p
+        .None => return
+    }
+    if !s.settings.browsing.recursive {
+        s.playlist.refocus(path)
+        return
+    }
+    let root = std.path.parent(path) ?? ""
+    if root.len() == 0u64 { return }
+    let files = siv.playlist.collect_below(root)
+    if files.is_empty() { return }
+    s.playlist.replace_files(move files)
+}
+
+/// Performs everything that needs the filesystem, the desktop or the GPU, before a frame.
+pub fn sync_window(mut sh: ui.Window, mut s: siv.App, vpw: f32, vph: f32) -> Option<(f32, f32)> needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, siv.jxl.LibJxl, siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.mem.Arena, siv.Xdnd } {
+    let resized: Option<(f32, f32)> = .None
+    // 1. Viewport size in logical points, from the layout the frame draws into.
+    let scale = match sh.window_display() {
+        .Some(dm) => { if dm.scale > 0.0 { dm.scale } else { 1.0 } }
+        .None => 1.0
+    }
+    s.apply_viewport(vpw, vph)
+    // 2. Intents that need the desktop or the filesystem.
+    if s.want_open_picker {
+        s.want_open_picker = false
+        let cur: Option<str> = s.playlist.current()
+        let start = match cur {
+            .Some(p) => std.path.parent(p) ?? ""
+            .None => ""
+        }
+        match siv.dialogs.pick_open(start) {
+            .Some(chosen) => { s.open_path(chosen); s.notice = "" }
+            .None => {}
+        }
+    }
+    if s.want_save_picker {
+        s.want_save_picker = false
+        let current: Option<str> = s.playlist.current()
+        match current {
+            .Some(source) => {
+                match siv.dialogs.pick_save(source) {
+                    .Some(target) => {
+                        let page = s.playlist.position().page
+                        match siv.save.save_as(source, page, s.rotation, target) {
+                            .None => { s.notice = "Saved ${target}" }
+                            .Some(e) => { s.notice = "Save failed: ${e}" }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if s.want_delete_path is .Some(_) {
+        let target = match s.want_delete_path.clone() {
+            .Some(p) => p
+            .None => ""
+        }
+        s.want_delete_path = .None
+        let name = std.path.file_name(target) ?? target
+        let ok = try { std.sys.Fs.remove(target)?; true } catch { _ => false }
+        if ok {
+            let _ = s.playlist.remove_current_file()
+            s.checked_ext_for = ""
+            s.sized_for = ""
+            s.has_image = false
+            s.decoded = siv.decode.Decoded {}
+            s.view = siv.view.ViewState.initial(s.settings.initial_mode())
+            s.rotation = siv.rotate.Rotation.None
+            s.frame = 0
+            s.frame_since_ns = 0
+            s.want_load = true
+            s.record_visit()
+            s.notice = "Deleted ${name}"
+        } else {
+            s.notice = "could not delete ${name}"
+        }
+    }
+    if s.want_rename is .Some(_) {
+        let offer = match s.want_rename.clone() {
+            .Some(o) => o
+            .None => siv.formats.RenameOffer { from: "", to: "", description: "" }
+        }
+        s.want_rename = .None
+        let from_name = std.path.file_name(offer.from) ?? offer.from
+        let to_name = std.path.file_name(offer.to) ?? offer.to
+        let ok = try { std.sys.Fs.rename(offer.from, offer.to)?; true } catch { _ => false }
+        if ok {
+            s.playlist.rename_path(offer.from, offer.to)
+            s.history.rename_path(offer.from, offer.to)
+            s.loaded_path = offer.to.clone()
+            s.checked_ext_for = offer.to.clone()
+            s.notice = "Renamed ${from_name} to ${to_name}"
+        } else {
+            s.rename_declined.push(offer.from.clone())
+            s.notice = "could not rename ${from_name}"
+        }
+    }
+    if s.want_scan {
+        s.want_scan = false
+        s.scan_around()
+    }
+    if s.want_save_settings {
+        s.want_save_settings = false
+        s.settings.save()
+    }
+    if s.want_info {
+        s.want_info = false
+        let current: Option<str> = s.playlist.current()
+        match current {
+            .Some(path) => {
+                s.info_lines = s.info_lines_for(path)
+                s.show_info = true
+            }
+            .None => {}
+        }
+    }
+    if s.want_register_default {
+        s.want_register_default = false
+        let cmd = std.sys.command(XDG_MIME)
+        std.sys.arg(mut cmd, "default")
+        std.sys.arg(mut cmd, DESKTOP_FILE)
+        for line in MIME_TYPES.lines() {
+            let t = line.trim()
+            if t.len() > 0u64 { std.sys.arg(mut cmd, t) }
+        }
+        let ok: Option<std.sys.Output> = try { Option<std.sys.Output>.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option<std.sys.Output>.None }
+        s.notice = match ok {
+            .Some(o) => {
+                match o.status {
+                    .Code { code } => if code == 0u8 { "${APP_NAME} is now the default image viewer" } else { "${XDG_MIME} exited with ${code}" }
+                    _ => "${XDG_MIME} failed"
+                }
+            }
+            .None => "could not run ${XDG_MIME}"
+        }
+    }
+    // 3. Load the image on screen if the cursor moved.
+    if s.want_load {
+        s.want_load = false
+        let current: Option<str> = s.playlist.current()
+        match current {
+            .Some(path) => {
+                let page = s.playlist.position().page
+                let decoded_result: Result<siv.decode.Decoded, siv.decode.Failure> = try { .Ok(siv.decode.decode_file(path, page)?) } catch { e => .Err(e) }
+                match decoded_result {
+                    .Ok(d) => {
+                        s.playlist.set_page_count_for(path, d.page_count)
+                        s.decoded = move d
+                        s.has_image = true
+                        s.loaded_path = path.clone()
+                        s.loaded_page = page
+                        s.error_text = ""
+                        s.frame = 0
+                        s.frame_since_ns = 0
+                        s.rotation = siv.rotate.Rotation.None
+                        s.notice = ""
+                        s.status_note = ""
+                    }
+                    .Err(e) => {
+                        s.has_image = false
+                        s.decoded = siv.decode.Decoded {}
+                        s.error_text = failure_text_for(e)
+                        s.loaded_path = path.clone()
+                        s.loaded_page = page
+                        s.composed_tag = ""
+                    }
+                }
+            }
+            .None => {
+                s.has_image = false
+                s.error_text = ""
+            }
+        }
+    }
+    // 4. Offer a rename when the contents do not match the extension.
+    if s.has_image && s.checked_ext_for != s.loaded_path {
+        s.checked_ext_for = s.loaded_path.clone()
+        if !s.rename_declined.contains(s.loaded_path) {
+            let header = s.read_header(s.loaded_path)
+            match siv.formats.rename_offer(s.loaded_path, header) {
+                .Some(offer) => { s.pending_rename = .Some(offer) }
+                .None => {}
+            }
+        }
+    }
+    // 5. Advance an animation.
+    if s.has_image && s.playing && s.decoded.is_animated() {
+        let now = std.perf.now_ns()
+        if s.frame_since_ns == 0u64 { s.frame_since_ns = now }
+        let delay_ns = s.decoded.delay_ms(s.frame) * 1000000u64
+        if now >= s.frame_since_ns + delay_ns {
+            s.frame = (s.frame + 1u64) % s.decoded.frames.len()
+            s.frame_since_ns = now
+        }
+    }
+    // 6. Compose the visible pixels and upload them when anything changed.
+    if s.has_image && s.decoded.frames.len() > 0u64 {
+        let tag = s.compose_tag()
+        if tag != s.composed_tag {
+            if s.frame >= s.decoded.frames.len() { s.frame = 0u64 }
+            siv.compose.render(s.decoded.frames[s.frame], s.view, s.vw, s.vh, mut s.compose_buf)
+            s.image_id = sh.replace_image(s.image_id, s.compose_buf, s.vw.to_u64(), s.vh.to_u64())
+            s.composed_tag = tag
+        }
+    }
+    // 7. Title.
+    let title = s.title_text()
+    if title != s.title {
+        let _ = sh.set_title(title)
+        s.title = title
+    }
+    // 8. Size the window to the image at the default scale.
+    if s.has_image && !s.fullscreen && s.settings.window.size_to_image && s.view.mode is .Default {
+        let key = "${s.loaded_path}|${s.loaded_page}|${s.rotation}"
+        if s.sized_for != key {
+            s.sized_for = key.clone()
+            let native_w = s.decoded.native_w.to_f32() / scale
+            let native_h = s.decoded.native_h.to_f32() / scale
+            let mon: (f32, f32) = match sh.window_display() {
+                .Some(dm) => {
+                    let r = dm.visible_rect()
+                    (r.w, r.h)
+                }
+                .None => (1920.0, 1080.0)
+            }
+            let avail_w = mon.0 * WINDOW_MONITOR_RATIO
+            let avail_h = mon.1 * WINDOW_MONITOR_RATIO - CHROME_HEIGHT
+            let fit_w = avail_w / (if native_w > 1.0 { native_w } else { 1.0 })
+            let fit_h = avail_h / (if native_h > 1.0 { native_h } else { 1.0 })
+            let fit = if fit_w < fit_h { fit_w } else { fit_h }
+            let capped = if fit < 1.0 { fit } else { 1.0 }
+            let pane_w = native_w * capped
+            let pane_h = native_h * capped
+            let want_w = if pane_w < MIN_WINDOW_SIZE { MIN_WINDOW_SIZE } else { pane_w }
+            let want_h = if pane_h < MIN_WINDOW_SIZE { MIN_WINDOW_SIZE } else { pane_h + CHROME_HEIGHT }
+            let cur_w = vpw
+            let cur_h = vph
+            let off_w = cur_w - want_w
+            let off_h = cur_h - want_h
+            let big_w = if off_w < 0.0 { 0.0 - off_w } else { off_w }
+            let big_h = if off_h < 0.0 { 0.0 - off_h } else { off_h }
+            if big_w > 2.0 || big_h > 2.0 {
+                sh.set_logical_size(want_w.to_u32(), want_h.to_u32())
+                resized = .Some((want_w, want_h))
+            }
+        }
+    }
+    // 8b. Drag and drop: an invisible sibling window accepts XDND drops; the dropped file
+    //     opens like a file chosen with File > Open.
+    if !s.xdnd_ready && s.xdnd_tries < 60u8 {
+        s.xdnd_tries += 1u8
+        if siv.Xdnd.init() > 0i32 { s.xdnd_ready = true }
+    }
+    if s.xdnd_ready {
+        let drop_buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+        let n = siv.Xdnd.poll(mut drop_buf, 2048i32)
+        if n > 0i32 {
+            let all: [u8] = drop_buf.view_of()
+            let path = std.text.from_utf8_slice(all[0u64..n.to_u64()]) ?? ""
+            if path.len() > 0u64 {
+                s.menu = 0u8
+                s.open_path(path)
+                s.notice = ""
+            }
+        }
+    }
+    // 9. Window position: applied after startup and after every programmatic resize (so the
+    //    window manager never sees the request before the window has its final size), and
+    //    moves are only remembered once they have been stable for POS_SETTLE_NS.
+    let host_h = sh.host_handle()
+    if host_h != 0u64 {
+        let now_ns = std.perf.now_ns()
+        if resized is .Some(_) {
+            s.pos_want_apply = true
+            s.pos_apply_at_ns = now_ns + POS_RESIZE_DELAY_NS
+            s.pos_grace_until_ns = now_ns + POS_GRACE_NS + POS_SETTLE_NS
+            s.pending_pos = .None
+        }
+        if s.pos_want_apply {
+            if s.pos_apply_at_ns == 0u64 { s.pos_apply_at_ns = now_ns + POS_APPLY_DELAY_NS }
+            if now_ns >= s.pos_apply_at_ns && !s.fullscreen {
+                s.pos_want_apply = false
+                s.pending_pos = .None
+                s.pos_grace_until_ns = now_ns + POS_GRACE_NS
+                if s.settings.window.start_position == "remembered" {
+                    match s.settings.window.last_position {
+                        .Some(p) => { let _ = ui.WindowHost.set_panel_origin(host_h, p.x, p.y) }
+                        .None => {}
+                    }
+                } else {
+                    let _ = ui.WindowHost.set_panel_origin(host_h, 0.0, 0.0)
+                }
+            }
+        } else if s.settings.window.start_position == "remembered" && !s.fullscreen && now_ns >= s.pos_grace_until_ns {
+            let xy: Vec<f32> = Vec.filled(2u64, 0.0)
+            if ui.WindowHost.panel_origin(host_h, mut xy) == 1u64 {
+                if s.note_position(xy[0u64], xy[1u64], now_ns) { s.settings.save() }
+            }
+        }
+    }
+    resized
+}
+
+// ---------------------------------------------------------------- draw
+
+fn draw(s: siv.App, mut v: ui.View<siv.Msg>) {
+    let t = ui.Theme.dark()
+    // width()/height() mark the frame viewport-dependent, so a resize rebuilds the layout.
+    let vp = ui.Size { w: v.width(), h: v.height() }
+    let black = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+    let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(6.0, 4.0) })
+    let text_st = v.style(ui.Style { color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { color: .Some(t.muted) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: black }) { mut v =>
+        if s.has_image {
+            v.image("frame", ui.Size { w: vp.w, h: vp.h }, s.image_id)
+        } else {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                if s.error_text.len() > 0u64 {
+                    v.text("err", s.error_text, text_st)
+                } else {
+                    v.text("hint", "Drop an image or folder here, or use Open (Ctrl+O)", muted_st)
+                }
+            }
+        }
+        if s.notice.len() > 0u64 || s.status_note.len() > 0u64 {
+            let note = if s.notice.len() > 0u64 { s.notice.clone() } else { s.status_note.clone() }
+            let note_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(8.0, 4.0), radius: 4.0 })
+            v.col("notice_layer", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, pad: ui.Insets.all(8.0) }) { mut v =>
+                v.row("notice_row", ui.Box { h: .Hug, style: note_st }) { mut v =>
+                    v.text("notice_text", note, text_st)
+                }
+            }
+        }
+        // ---- menu bar: File, View, Image, Options, Help (hidden in fullscreen)
+        if !s.fullscreen {
+            let title_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 7.0), hover_bg: .Some(t.border) })
+            let open_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 7.0), bg: .Some(t.border), hover_bg: .Some(t.border) })
+            let mf = ui.Font.body()
+            let w1 = v.measure_text("File", mf) + 24.0
+            let w2 = v.measure_text("View", mf) + 24.0
+            let w3 = v.measure_text("Image", mf) + 24.0
+            let w4 = v.measure_text("Options", mf) + 24.0
+            let w5 = v.measure_text("Help", mf) + 24.0
+            v.row("menubar", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: bar_st }) { mut v =>
+                v.row_ix(0u64, ui.Box { w: .Fixed { pt: w1 }, h: .Hug, justify: .Center, style: if s.menu == 1u8 { open_st } else { title_st } }) { mut v =>
+                    v.on_click(.ToggleMenu { which: 1u8 })
+                    v.text("t", "File", text_st)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => { if s.menu != 0u8 && s.menu != 1u8 { .Send(.HoverMenu { which: 1u8 }) } else { .Pass } }
+                        _ => .Pass
+                    }
+                }
+                v.row_ix(1u64, ui.Box { w: .Fixed { pt: w2 }, h: .Hug, justify: .Center, style: if s.menu == 2u8 { open_st } else { title_st } }) { mut v =>
+                    v.on_click(.ToggleMenu { which: 2u8 })
+                    v.text("t", "View", text_st)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => { if s.menu != 0u8 && s.menu != 2u8 { .Send(.HoverMenu { which: 2u8 }) } else { .Pass } }
+                        _ => .Pass
+                    }
+                }
+                v.row_ix(2u64, ui.Box { w: .Fixed { pt: w3 }, h: .Hug, justify: .Center, style: if s.menu == 3u8 { open_st } else { title_st } }) { mut v =>
+                    v.on_click(.ToggleMenu { which: 3u8 })
+                    v.text("t", "Image", text_st)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => { if s.menu != 0u8 && s.menu != 3u8 { .Send(.HoverMenu { which: 3u8 }) } else { .Pass } }
+                        _ => .Pass
+                    }
+                }
+                v.row_ix(3u64, ui.Box { w: .Fixed { pt: w4 }, h: .Hug, justify: .Center, style: if s.menu == 4u8 { open_st } else { title_st } }) { mut v =>
+                    v.on_click(.ToggleMenu { which: 4u8 })
+                    v.text("t", "Options", text_st)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => { if s.menu != 0u8 && s.menu != 4u8 { .Send(.HoverMenu { which: 4u8 }) } else { .Pass } }
+                        _ => .Pass
+                    }
+                }
+                v.row_ix(4u64, ui.Box { w: .Fixed { pt: w5 }, h: .Hug, justify: .Center, style: if s.menu == 5u8 { open_st } else { title_st } }) { mut v =>
+                    v.on_click(.ToggleMenu { which: 5u8 })
+                    v.text("t", "Help", text_st)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => { if s.menu != 0u8 && s.menu != 5u8 { .Send(.HoverMenu { which: 5u8 }) } else { .Pass } }
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+        // ---- dropdown for the open menu
+        if s.menu != 0u8 && !s.fullscreen {
+            v.col("backdrop_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: MENU_BAR_H, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("backdrop_area", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.on_click(.CloseMenu)
+                    v.rect("bd", ui.Box { w: .Fill, h: .Fill })
+                }
+            }
+            let item_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), radius: 4.0, hover_bg: .Some(t.border), pressed_bg: .Some(t.border) })
+            let panel_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.all(4.0), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.28 })
+            let sep_st = v.style(ui.Style { bg: .Some(t.border) })
+            let mf2 = ui.Font.body()
+            let mw1 = v.measure_text("File", mf2) + 24.0
+            let mw2 = v.measure_text("View", mf2) + 24.0
+            let mw3 = v.measure_text("Image", mf2) + 24.0
+            let mw4 = v.measure_text("Options", mf2) + 24.0
+            let mx = if s.menu == 1u8 { 4.0 } else if s.menu == 2u8 { 4.0 + mw1 + 2.0 } else if s.menu == 3u8 { 4.0 + mw1 + mw2 + 4.0 } else if s.menu == 4u8 { 4.0 + mw1 + mw2 + mw3 + 6.0 } else { 4.0 + mw1 + mw2 + mw3 + mw4 + 8.0 }
+            v.col("menu_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx, top: MENU_BAR_H + 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("menu_panel", ui.Box { style: panel_st, w: .Fixed { pt: MENU_PANEL_W }, h: .Hug, gap: 1.0 }) { mut v =>
+                    if s.menu == 1u8 {
+                        v.row_ix(0u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.OpenFile)
+                            v.text("l", "Open...", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Ctrl+O", muted_st)
+                        }
+                        v.row_ix(1u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.SaveFile)
+                            v.text("l", "Save as...", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Ctrl+S", muted_st)
+                        }
+                        v.col_ix(2u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(3u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.Quit)
+                            v.text("l", "Exit", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Esc", muted_st)
+                        }
+                    } else if s.menu == 2u8 {
+                        v.row_ix(0u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.ToggleFit)
+                            v.text("mk", if s.view.mode is .Fit { "✓" } else { " " }, text_st)
+                            v.text("l", "Fit to window", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "F", muted_st)
+                        }
+                        v.row_ix(1u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.ResetZoom)
+                            v.text("mk", " ", text_st)
+                            v.text("l", "Reset to default scale", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "0", muted_st)
+                        }
+                        v.col_ix(2u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(3u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.ZoomIn)
+                            v.text("mk", " ", text_st)
+                            v.text("l", "Zoom in", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "+", muted_st)
+                        }
+                        v.row_ix(4u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.ZoomOut)
+                            v.text("mk", " ", text_st)
+                            v.text("l", "Zoom out", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "-", muted_st)
+                        }
+                        v.col_ix(5u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(6u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.Enter)
+                            v.text("mk", " ", text_st)
+                            v.text("l", "Toggle fullscreen", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Enter", muted_st)
+                        }
+                    } else if s.menu == 3u8 {
+                        v.row_ix(0u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.RotateRight)
+                            v.text("l", "Rotate right", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Shift+R", muted_st)
+                        }
+                        v.row_ix(1u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.RotateLeft)
+                            v.text("l", "Rotate left", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Shift+L", muted_st)
+                        }
+                        v.col_ix(2u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(3u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.CopyImage)
+                            v.text("l", "Copy to clipboard", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Ctrl+C", muted_st)
+                        }
+                        v.col_ix(4u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(5u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.TogglePlay)
+                            v.text("l", if s.playing { "Pause animation" } else { "Play animation" }, text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "S", muted_st)
+                        }
+                        v.col_ix(6u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(7u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.ShowInfo)
+                            v.text("l", "Information", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Ctrl+I", muted_st)
+                        }
+                    } else if s.menu == 4u8 {
+                        v.row_ix(0u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.FlipRecursive)
+                            v.text("mk", if s.settings.browsing.recursive { "✓" } else { " " }, text_st)
+                            v.text("l", "Recursive", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", " ", muted_st)
+                        }
+                        v.col_ix(1u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(2u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.ShowSettings)
+                            v.text("mk", " ", text_st)
+                            v.text("l", "Settings...", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", "Ctrl+,", muted_st)
+                        }
+                        v.col_ix(3u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(4u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: item_st }) { mut v =>
+                            v.on_click(.RegisterDefault)
+                            v.text("mk", " ", text_st)
+                            v.text("l", "Set as default image viewer", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", " ", muted_st)
+                        }
+                    } else if s.menu == 5u8 {
+                        v.row_ix(0u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.ShowHelp)
+                            v.text("l", "Keyboard shortcuts", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", " ", muted_st)
+                        }
+                        v.col_ix(1u64, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+                            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                        }
+                        v.row_ix(2u64, ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: item_st }) { mut v =>
+                            v.on_click(.ShowAbout)
+                            v.text("l", "About", text_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                            v.text("s", " ", muted_st)
+                        }
+                    }
+                }
+            }
+        }
+    
+
+    let delete_name = match s.pending_delete {
+        .Some(path) => std.path.file_name(path) ?? path
+        .None => ""
+    }
+    ui.kit.dialog(mut v, "delete-dialog", s.pending_delete is .Some(_), "Delete file", .Dark, .CancelDialog, { mut v =>
+        v.text("q", "Delete ${delete_name} permanently?", text_st)
+        v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("delete", "Delete", .ConfirmDelete)
+            v.button("cancel", "Cancel", .CancelDialog)
+        }
+        v.text("hint2", "Enter or Space deletes · Esc cancels", muted_st)
+    })
+    let rename_desc = match s.pending_rename {
+        .Some(offer) => offer.description.clone()
+        .None => ""
+    }
+    let rename_from = match s.pending_rename {
+        .Some(offer) => std.path.file_name(offer.from) ?? offer.from
+        .None => ""
+    }
+    let rename_to = match s.pending_rename {
+        .Some(offer) => std.path.file_name(offer.to) ?? offer.to
+        .None => ""
+    }
+    ui.kit.dialog(mut v, "rename-dialog", s.pending_rename is .Some(_), "Wrong file extension", .Dark, .CancelDialog, { mut v =>
+        v.text("q", "${rename_from} is a ${rename_desc}.", text_st)
+        v.text("q2", "Rename it to ${rename_to}?", text_st)
+        v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("rename", "Rename", .RenameAccepted)
+            v.button("keep", "Keep the name", .CancelDialog)
+        }
+        v.text("hint2", "Enter or Space renames · Esc keeps the name", muted_st)
+    })
+    ui.kit.dialog(mut v, "info-dialog", s.show_info, "Image information", .Dark, .Escape, { mut v =>
+        v.col("lines", ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..s.info_lines.len() {
+                v.row_ix(i, ui.Box { h: .Hug }) { mut v => v.text("l", s.info_lines[i], text_st) }
+            }
+        }
+        v.row("acts", ui.Box { gap: 8.0 }) { mut v => v.button("close", "Close", .Escape) }
+    })
+    ui.kit.dialog(mut v, "help-dialog", s.show_help, "Keyboard shortcuts", .Dark, .Escape, { mut v =>
+        v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..21u64 {
+                v.row_ix(i, ui.Box { h: .Hug, gap: 16.0 }) { mut v =>
+                    v.text("k", HELP_KEYS[i], text_st)
+                    v.text("a", HELP_ACTS[i], muted_st)
+                }
+            }
+        }
+        v.row("acts", ui.Box { gap: 8.0 }) { mut v => v.button("close", "Close", .Escape) }
+    })
+    ui.kit.dialog(mut v, "about-dialog", s.show_about, "About", .Dark, .Escape, { mut v =>
+        v.text("t1", "${APP_NAME}, written in Blood", text_st)
+        v.text("t2", "Fast, keyboard-driven image viewer for Linux, modelled on IrfanView.", muted_st)
+        v.text("t3", "Blood build 0.1.0", muted_st)
+        v.row("acts", ui.Box { gap: 8.0 }) { mut v => v.button("close", "Close", .Escape) }
+    })
+    ui.kit.dialog(mut v, "settings-dialog", s.show_settings, "Settings", .Dark, .Escape, { mut v =>
+        v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+            v.text("head1", "Browsing", text_st)
+            ui.kit.switch(mut v, "wrap", "Start over at the end of the list", s.settings.browsing.wrap, .FlipWrap, .Dark)
+            ui.kit.switch(mut v, "recursive", "Include subfolders", s.settings.browsing.recursive, .FlipRecursive, .Dark)
+            v.text("head2", "Viewing", text_st)
+            ui.kit.switch(mut v, "scale", "Fit to window when an image opens", s.settings.viewing.scale_mode == "fit-to-window", .FlipScaleMode, .Dark)
+            v.text("head3", "Window", text_st)
+            ui.kit.switch(mut v, "size", "Size the window to the image", s.settings.window.size_to_image, .FlipSizeToImage, .Dark)
+            ui.kit.switch(mut v, "pos", "Remember the window position", s.settings.window.start_position == "remembered", .FlipStartPosition, .Dark)
+            v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+                v.button("default", "Set as default image viewer", .RegisterDefault)
+                v.button("close", "Close", .Escape)
+            }
+        }
+    })
+    }
+
+    v.key(.Space, ui.Mods {}, .Space)
+    v.key(.Enter, ui.Mods {}, .Enter)
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.PageDown, ui.Mods {}, .Next)
+    v.key(.PageUp, ui.Mods {}, .PrevPage)
+    v.key(.Backspace, ui.Mods {}, .Back)
+    v.key(.Delete, ui.Mods {}, .DeleteKey)
+    v.key(.Left, ui.Mods {}, .Back)
+    v.key(.Right, ui.Mods {}, .Next)
+    v.key(.Up, ui.Mods {}, .PanUp)
+    v.key(.Down, ui.Mods {}, .PanDown)
+    v.key(.Char { ch: 110u32 }, ui.Mods {}, .NextFile)
+    v.key(.Char { ch: 112u32 }, ui.Mods {}, .PrevFile)
+    v.key(.Char { ch: 114u32 }, ui.Mods {}, .Random)
+    v.key(.Char { ch: 82u32 }, ui.Mods { shift: true }, .RotateRight)
+    v.key(.Char { ch: 76u32 }, ui.Mods { shift: true }, .RotateLeft)
+    v.key(.Char { ch: 102u32 }, ui.Mods {}, .ToggleFit)
+    v.key(.Char { ch: 115u32 }, ui.Mods {}, .TogglePlay)
+    v.key(.Char { ch: 48u32 }, ui.Mods {}, .ResetZoom)
+    v.key(.Char { ch: 43u32 }, ui.Mods {}, .ZoomIn)
+    v.key(.Char { ch: 61u32 }, ui.Mods {}, .ZoomIn)
+    v.key(.Char { ch: 43u32 }, ui.Mods { shift: true }, .ZoomIn)
+    v.key(.Char { ch: 45u32 }, ui.Mods {}, .ZoomOut)
+    v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, .OpenFile)
+    v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, .SaveFile)
+    v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true }, .CopyImage)
+    v.key(.Char { ch: 105u32 }, ui.Mods { cmd: true }, .ShowInfo)
+    v.key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, .ShowSettings)
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dx: _, dy, precise: _ } => {
+                if dy != 0.0 { .Send(.Wheel { notches: dy / WHEEL_POINTS_PER_NOTCH, ax: ev.x, ay: ev.y }) } else { .Pass }
+            }
+            .Down { button: _, clicks: _ } => .Pass
+            _ => .Pass
+        }
+    }
+}
+
+// ---------------------------------------------------------------- window loop
+
+fn run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, siv.jxl.LibJxl, siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.mem.Arena, std.sys.Stdio, siv.LibcEnv, siv.Xdnd } {
+    let argv = std.os.args()
+    let given: Vec<str> = []
+    for a in argv { given.push(a.clone()) }
+    let probe = false
+    let start_menu = 0u8
+    let force_wayland = false
+    let file_args: Vec<str> = []
+    if given.len() >= 2u64 && given[0u64] == "--probe" {
+        probe = true
+        file_args.push(given[1u64].clone())
+    } else if given.len() >= 3u64 && given[0u64] == "--menu" {
+        start_menu = (std.num.parse_u64(given[1u64]) ?? 0u64).to_u8()
+        file_args.push(given[2u64].clone())
+    } else {
+        for a in given {
+            if a == "--wayland" { force_wayland = true } else { file_args.push(a.clone()) }
+        }
+    }
+    if !force_wayland && !probe { siv.use_xwayland() }
+    let settings = siv.settings.Settings.load()
+    let mode = settings.initial_mode()
+    let s = siv.App {
+        playlist: siv.playlist.from_args(file_args),
+        view: siv.view.ViewState.initial(mode),
+        settings: move settings,
+        random: siv.rand.Random.seeded(),
+    }
+    s.history = siv.history.History.new()
+    s.want_load = true
+    s.want_scan = s.settings.browsing.recursive
+    s.menu = start_menu
+    s.record_visit()
+    if probe {
+        let cur: Option<str> = s.playlist.current()
+        match cur {
+            .Some(path) => {
+                let page = s.playlist.position().page
+                let rr: Result<siv.decode.Decoded, siv.decode.Failure> = try { .Ok(siv.decode.decode_file(path, page)?) } catch { e => .Err(e) }
+                match rr {
+                    .Ok(d) => { std.sys.Stdio.eprintln("probe ok: ${d.native_w}x${d.native_h} pages=${d.page_count} frames=${d.frames.len()}") },
+                    .Err(e) => { std.sys.Stdio.eprintln("probe failed: ${e}") },
+                }
+            }
+            .None => { std.sys.Stdio.eprintln("probe: nothing to load") }
+        }
+        return 0u8
+    }
+    s.preload_startup()
+    let origin = siv.startup_origin(s)
+    if origin is .Some(_) { s.pos_want_apply = false }
+    let r = ui.app.Runner.open<siv.Win, siv.Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window_with(siv.Win.Main, APP_NAME, siv.window_spec(s, origin))
+        r.sh.every("siv-drop-poll", std.time.millis(100), siv.Msg.Poll)
+        r.reconcile_windows()
+        r.set_idle_wait_ms(16u64)
+        if !opened {
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        let vpw = lw.session.scene.draft.vw
+                        let vph = lw.session.scene.draft.vh
+                        let resized = siv.sync_window(mut lw.sh, mut s, vpw, vph)
+                        if resized is .Some(sz) {
+                            let (nw, nh) = sz
+                            siv.apply_scene_viewport(mut lw.session, nw, nh)
+                        }
+                        draw(s, mut lw.session.scene.draft)
+                        let animating = s.playing && s.has_image && s.decoded.is_animated()
+                        let watch_pos = (s.settings.window.start_position == "remembered" || s.pos_want_apply) && !s.fullscreen
+                        r.restore_slot(slot, move lw)
+                        // Keep frames coming while the position is being remembered so a move is seen.
+                        if animating || watch_pos { r.invalidate(siv.Win.Main) }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    siv.on(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { siv.LibcEnv } {
+            provide { ui.WindowHost } {
+            provide { siv.jxl.LibJxl } {
+                provide { siv.pdfrender.Poppler } {
+                    provide { siv.pdfrender.Cairo } {
+                        provide { std.mem.Arena } {
+                            provide { siv.Xdnd } {
+                            siv.run()
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+test "menu state machine: open, hover-switch, toggle-close, action closes" {
+    let s = siv.App {}
+    let cmds = ui.Cmds.new<siv.Msg>()
+    siv.on(mut s, .ToggleMenu { which: 2u8 }, mut cmds)
+    assert s.menu == 2u8
+    siv.on(mut s, .HoverMenu { which: 3u8 }, mut cmds)
+    assert s.menu == 3u8
+    siv.on(mut s, .ToggleMenu { which: 3u8 }, mut cmds)
+    assert s.menu == 0u8
+    siv.on(mut s, .HoverMenu { which: 4u8 }, mut cmds)
+    assert s.menu == 0u8
+    siv.on(mut s, .ToggleMenu { which: 5u8 }, mut cmds)
+    siv.on(mut s, .ShowAbout, mut cmds)
+    assert s.show_about == true
+    assert s.menu == 0u8
+    siv.on(mut s, .Escape, mut cmds)
+    assert s.show_about == false
+    siv.on(mut s, .ToggleMenu { which: 1u8 }, mut cmds)
+    assert s.menu == 1u8
+    siv.on(mut s, .CloseMenu, mut cmds)
+    assert s.menu == 0u8
+    assert s.show_about == false
+}
+
+test "rotation turns the decoded pixels and dims" {
+    let s = siv.App {}
+    let px: Vec<u8> = Vec.filled(4u64 * 2u64 * 4u64, 200u8)
+    s.decoded.frames.push(image.Image { w: 4u32, h: 2u32, pixels: move px })
+    s.decoded.native_w = 4u32
+    s.decoded.native_h = 2u32
+    s.has_image = true
+    let cmds = ui.Cmds.new<siv.Msg>()
+    siv.on(mut s, .RotateRight, mut cmds)
+    assert s.rotation == siv.rotate.Rotation.Right90
+    assert s.decoded.native_w == 2u32
+    assert s.decoded.native_h == 4u32
+    assert s.decoded.frames[0u64].w == 2u32
+    assert s.decoded.frames[0u64].h == 4u32
+    siv.on(mut s, .RotateLeft, mut cmds)
+    assert s.rotation == siv.rotate.Rotation.None
+    assert s.decoded.native_w == 4u32
+    assert s.decoded.native_h == 2u32
+}
+
+test "the viewport follows the layout (fullscreen in and out)" {
+    let s = siv.App {}
+    s.apply_viewport(3440.0, 1440.0)
+    assert s.vw == 3440u32
+    assert s.vh == 1440u32
+    s.apply_viewport(626.0, 461.0)
+    assert s.vw == 626u32
+    assert s.vh == 461u32
+    s.apply_viewport(0.0, 0.0)
+    assert s.vw == 626u32
+}
+
+test "the window position is remembered once it stays put for a moment" {
+    let s = siv.App {}
+    assert !s.note_position(10.0, 20.0, 1000000000u64)
+    // still moving: a different value restarts the wait
+    assert !s.note_position(12.0, 20.0, 1100000000u64)
+    // 100 ms at rest is not enough
+    assert !s.note_position(12.0, 20.0, 1200000000u64)
+    // 300 ms stable is remembered
+    assert s.note_position(12.0, 20.0, 1400000000u64)
+    let p = s.settings.window.last_position ?? siv.settings.Point2 { x: 0.0, y: 0.0 }
+    assert p.x == 12.0 && p.y == 20.0
+    // unchanged position is not stored again
+    assert !s.note_position(12.0, 20.0, 1800000000u64)
+}
+
+test "the startup origin follows the setting" {
+    let s = siv.App {}
+    let p = siv.startup_origin(s) ?? ui.app.Point { x: -1.0, y: -1.0 }
+    assert p.x == 0.0 && p.y == 0.0
+    s.settings.window.start_position = "remembered"
+    assert siv.startup_origin(s).is_none()
+    s.settings.window.last_position = .Some(siv.settings.Point2 { x: 300.0, y: 200.0 })
+    let q = siv.startup_origin(s) ?? ui.app.Point { x: -1.0, y: -1.0 }
+    assert q.x == 300.0 && q.y == 200.0
+}

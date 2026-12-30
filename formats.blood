@@ -1,0 +1,161 @@
+/// Content sniffing for the rename suggestion when a file's extension does not match its bytes.
+namespace siv.formats
+
+@derive(Eq, Show)
+pub struct Sniffed {
+    pub extension: str
+    pub description: str
+}
+
+@derive(Eq, Show)
+pub struct RenameOffer {
+    pub from: str
+    pub to: str
+    pub description: str
+}
+
+priv const RAW_EXTENSIONS: [str; 10] = ["cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "pef", "srw"]
+
+fn starts_with(header: [u8], sig: [u8]) -> bool {
+    if header.len() < sig.len() { return false }
+    for i in 0..sig.len() {
+        if header[i] != sig[i] { return false }
+    }
+    true
+}
+
+fn contains_bytes(header: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || header.len() < needle.len() { return false }
+    let last = header.len() - needle.len()
+    for at in 0..=last {
+        let ok = true
+        for j in 0..needle.len() {
+            if header[at + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Container and image kinds recognised by their leading bytes.
+pub fn sniff(header: [u8]) -> Option<siv.formats.Sniffed> {
+    if starts_with(header, [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07]) {
+        return .Some(siv.formats.Sniffed { extension: "cbr", description: "RAR comic archive" })
+    }
+    if starts_with(header, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return .Some(siv.formats.Sniffed { extension: "cb7", description: "7z comic archive" })
+    }
+    if starts_with(header, [0x50, 0x4B, 0x03, 0x04]) || starts_with(header, [0x50, 0x4B, 0x05, 0x06]) || starts_with(header, [0x50, 0x4B, 0x07, 0x08]) {
+        return .Some(siv.formats.Sniffed { extension: "cbz", description: "ZIP comic archive" })
+    }
+    if contains_bytes(header, [0x25, 0x50, 0x44, 0x46, 0x2D]) {
+        return .Some(siv.formats.Sniffed { extension: "pdf", description: "PDF document" })
+    }
+    if starts_with(header, [0xFF, 0x0A]) || starts_with(header, [0, 0, 0, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A]) {
+        return .Some(siv.formats.Sniffed { extension: "jxl", description: "JPEG XL image" })
+    }
+    if starts_with(header, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return .Some(siv.formats.Sniffed { extension: "png", description: "PNG image" })
+    }
+    if starts_with(header, [0xFF, 0xD8, 0xFF]) {
+        return .Some(siv.formats.Sniffed { extension: "jpg", description: "JPEG image" })
+    }
+    if starts_with(header, [0x47, 0x49, 0x46, 0x38]) {
+        return .Some(siv.formats.Sniffed { extension: "gif", description: "GIF image" })
+    }
+    if starts_with(header, [0x52, 0x49, 0x46, 0x46]) && header.len() >= 12u64 && header[8u64] == 0x57 && header[9u64] == 0x45 && header[10u64] == 0x42 && header[11u64] == 0x50 {
+        return .Some(siv.formats.Sniffed { extension: "webp", description: "WebP image" })
+    }
+    if starts_with(header, [0x49, 0x49, 0x2A, 0x00]) || starts_with(header, [0x4D, 0x4D, 0x00, 0x2A]) {
+        return .Some(siv.formats.Sniffed { extension: "tif", description: "TIFF image" })
+    }
+    if starts_with(header, [0x42, 0x4D]) {
+        return .Some(siv.formats.Sniffed { extension: "bmp", description: "BMP image" })
+    }
+    if starts_with(header, [0x71, 0x6F, 0x69, 0x66]) {
+        return .Some(siv.formats.Sniffed { extension: "qoi", description: "QOI image" })
+    }
+    if starts_with(header, [0x50, 0x36]) || starts_with(header, [0x50, 0x33]) {
+        return .Some(siv.formats.Sniffed { extension: "pnm", description: "PNM image" })
+    }
+    if starts_with(header, [0x44, 0x44, 0x53, 0x20]) {
+        return .Some(siv.formats.Sniffed { extension: "dds", description: "DDS image" })
+    }
+    if starts_with(header, [0x00, 0x00, 0x01, 0x00]) {
+        return .Some(siv.formats.Sniffed { extension: "ico", description: "ICO image" })
+    }
+    if starts_with(header, [0x23, 0x3F, 0x52, 0x41, 0x44, 0x49, 0x41, 0x4E, 0x43, 0x45]) {
+        return .Some(siv.formats.Sniffed { extension: "hdr", description: "HDR image" })
+    }
+    .None
+}
+
+pub fn is_raw_extension(ext_lower: str) -> bool {
+    for e in RAW_EXTENSIONS { if ext_lower == e { return true } }
+    false
+}
+
+/// Whether `current` (lowercase, no dot) is one of the names `actual` is allowed to use.
+pub fn is_alias(actual: str, current: str) -> bool {
+    match actual {
+        "png" => current == "png" || current == "apng"
+        "jpg" => current == "jpg" || current == "jpeg" || current == "jpe" || current == "jfif"
+        "tif" => current == "tif" || current == "tiff"
+        "pnm" => current == "pnm" || current == "ppm" || current == "pgm" || current == "pbm"
+        _ => current == actual
+    }
+}
+
+/// A rename target when the file's contents do not match its extension.
+pub fn rename_offer(path: str, header: [u8]) -> Option<siv.formats.RenameOffer> {
+    let current = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    let sniffed = match siv.formats.sniff(header) {
+        .Some(s) => s
+        .None => return .None
+    }
+    if sniffed.extension == "tif" && siv.formats.is_raw_extension(current) { return .None }
+    if siv.formats.is_alias(sniffed.extension, current) { return .None }
+    let target = std.path.with_extension(path, sniffed.extension) ?? ""
+    if target.len() == 0u64 { return .None }
+    .Some(siv.formats.RenameOffer { from: path.clone(), to: target, description: sniffed.description })
+}
+
+test "a png named jpg is offered a png name" {
+    let png: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    let offer = siv.formats.rename_offer("/tmp/photo.jpg", png) ?? siv.formats.RenameOffer { from: "", to: "", description: "" }
+    assert offer.to == "/tmp/photo.png"
+    assert offer.description == "PNG image"
+}
+
+test "matching extensions are not offered a rename" {
+    let png: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    assert siv.formats.rename_offer("/tmp/photo.png", png).is_none()
+    assert siv.formats.rename_offer("/tmp/photo.APNG", png).is_none()
+}
+
+test "a pdf named png is offered a pdf name" {
+    let pdf: [u8; 9] = [0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x37, 0x0A]
+    let offer = siv.formats.rename_offer("/tmp/document.png", pdf) ?? siv.formats.RenameOffer { from: "", to: "", description: "" }
+    assert offer.to == "/tmp/document.pdf"
+}
+
+test "an archive is offered the extension for its container" {
+    let zip: [u8; 5] = [0x50, 0x4B, 0x03, 0x04, 0x72]
+    let offer = siv.formats.rename_offer("/tmp/book.cbr", zip) ?? siv.formats.RenameOffer { from: "", to: "", description: "" }
+    assert offer.to == "/tmp/book.cbz"
+    let rar: [u8; 8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x72, 0x65]
+    let offer2 = siv.formats.rename_offer("/tmp/book.cbz", rar) ?? siv.formats.RenameOffer { from: "", to: "", description: "" }
+    assert offer2.to == "/tmp/book.cbr"
+}
+
+test "camera raw is not mistaken for tiff" {
+    let tiff: [u8; 4] = [0x49, 0x49, 0x2A, 0x00]
+    assert siv.formats.rename_offer("/tmp/capture.cr2", tiff).is_none()
+    assert siv.formats.rename_offer("/tmp/capture.dng", tiff).is_none()
+}
+
+test "a jxl named jpg is offered a jxl name" {
+    let jxl: [u8; 3] = [0xFF, 0x0A, 0x72]
+    let offer = siv.formats.rename_offer("/tmp/art.jpg", jxl) ?? siv.formats.RenameOffer { from: "", to: "", description: "" }
+    assert offer.to == "/tmp/art.jxl"
+}

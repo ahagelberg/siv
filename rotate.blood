@@ -1,0 +1,135 @@
+/// Quarter-turn rotation of the viewed image and EXIF orientation handling.
+namespace siv.rotate
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Rotation {
+    None
+    Right90
+    Right180
+    Right270
+}
+
+pub fn Rotation.clockwise(r: Rotation) -> Rotation {
+    match r {
+        .None => .Right90
+        .Right90 => .Right180
+        .Right180 => .Right270
+        .Right270 => .None
+    }
+}
+
+pub fn Rotation.counter_clockwise(r: Rotation) -> Rotation {
+    match r {
+        .None => .Right270
+        .Right90 => .None
+        .Right180 => .Right90
+        .Right270 => .Right180
+    }
+}
+
+pub fn Rotation.is_turned(r: Rotation) -> bool {
+    match r {
+        .Right90 | .Right270 => true
+        _ => false
+    }
+}
+
+pub fn Rotation.dimensions(r: Rotation, width: u32, height: u32) -> (u32, u32) {
+    if r.is_turned() { (height, width) } else { (width, height) }
+}
+
+/// Rotates tightly packed RGBA8 pixels. Output dimensions follow `Rotation.dimensions`.
+pub fn Rotation.apply(r: Rotation, rgba: [u8], width: u32, height: u32) -> Vec<u8> {
+    if r is .None { return rgba.to_vec() }
+    let (dst_w, dst_h) = r.dimensions(width, height)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out: Vec<u8> = Vec.filled(rgba.len(), 0u8)
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    for y in 0..dh {
+        for x in 0..dw {
+            let sx = match r {
+                .Right90 => y
+                .Right180 => w - 1u64 - x
+                .Right270 => w - 1u64 - y
+                .None => x
+            }
+            let sy = match r {
+                .Right90 => h - 1u64 - x
+                .Right180 => h - 1u64 - y
+                .Right270 => x
+                .None => y
+            }
+            let src = (sy * w + sx) * 4u64
+            let dst = (y * dw + x) * 4u64
+            out[dst] = rgba[src]
+            out[dst + 1u64] = rgba[src + 1u64]
+            out[dst + 2u64] = rgba[src + 2u64]
+            out[dst + 3u64] = rgba[src + 3u64]
+        }
+    }
+    out
+}
+
+/// Mirrors every row left to right.
+pub fn flip_horizontal(rgba: [u8], width: u32, _height: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(rgba.len(), 0u8)
+    let w = width.to_u64()
+    let rows = rgba.len() / (w * 4u64)
+    for y in 0..rows {
+        for x in 0..w {
+            let src = (y * w + x) * 4u64
+            let dst = (y * w + (w - 1u64 - x)) * 4u64
+            out[dst] = rgba[src]
+            out[dst + 1u64] = rgba[src + 1u64]
+            out[dst + 2u64] = rgba[src + 2u64]
+            out[dst + 3u64] = rgba[src + 3u64]
+        }
+    }
+    out
+}
+
+/// Applies an EXIF orientation (1-8) and returns the buffer with its new dimensions.
+pub fn orient(rgba: [u8], width: u32, height: u32, orientation: u32) -> (Vec<u8>, u32, u32) {
+    let rotation = match orientation {
+        4u32 => siv.rotate.Rotation.Right180
+        5u32 | 6u32 => siv.rotate.Rotation.Right90
+        7u32 | 8u32 => siv.rotate.Rotation.Right270
+        _ => siv.rotate.Rotation.None
+    }
+    let (new_w, new_h) = rotation.dimensions(width, height)
+    let turned = rotation.apply(rgba, width, height)
+    match orientation {
+        2u32 | 4u32 | 5u32 | 7u32 => (flip_horizontal(turned, new_w, new_h), new_w, new_h)
+        _ => (turned, new_w, new_h)
+    }
+}
+
+test "right 90 turns 2x1 into 1x2" {
+    let source: [u8; 8] = [1, 1, 1, 255, 2, 2, 2, 255]
+    let rotated = siv.rotate.Rotation.Right90.apply(source, 2u32, 1u32)
+    assert siv.rotate.Rotation.Right90.dimensions(2u32, 1u32) == (1u32, 2u32)
+    assert rotated == [1, 1, 1, 255, 2, 2, 2, 255]
+}
+
+test "quarter turns are inverse" {
+    let source: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let turned = siv.rotate.Rotation.Right90.apply(source, 2u32, 1u32)
+    let back = siv.rotate.Rotation.Right270.apply(turned, 1u32, 2u32)
+    assert back == source
+}
+
+test "exif orientation 6 turns clockwise" {
+    let source: [u8; 8] = [1, 1, 1, 255, 2, 2, 2, 255]
+    let (buffer, w, h) = siv.rotate.orient(source, 2u32, 1u32, 6u32)
+    assert (w, h) == (1u32, 2u32)
+    assert buffer == [1, 1, 1, 255, 2, 2, 2, 255]
+}
+
+test "exif orientation 2 mirrors without turning" {
+    let source: [u8; 8] = [1, 1, 1, 255, 2, 2, 2, 255]
+    let (buffer, w, h) = siv.rotate.orient(source, 2u32, 1u32, 2u32)
+    assert (w, h) == (2u32, 1u32)
+    assert buffer == [2, 2, 2, 255, 1, 1, 1, 255]
+}

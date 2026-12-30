@@ -1,0 +1,390 @@
+/// Decoding files to RGBA frames: the `image` package plus EXIF orientation and GIF animation.
+namespace siv.decode
+
+pub const FIRST_PAGE: u64 = 0
+pub const DEFAULT_FRAME_DELAY_MS: u64 = 100
+const MIN_FRAME_DELAY_MS: u64 = 20
+const MAX_ANIM_FRAMES: u64 = 512
+
+@derive(Eq, Show)
+pub enum Failure {
+    Failed { message: str }
+}
+
+pub struct Decoded {
+    pub frames: Vec<image.Image> = []
+    pub delays_ms: Vec<u64> = []
+    pub page_count: u64 = 1
+    /// Dimensions after rotation, before any view downscaling.
+    pub native_w: u32 = 0
+    pub native_h: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Container {
+    Image
+    Gif
+    Png
+    Webp
+    Ico
+    Hdr
+    Dds
+    Pdf
+    Jxl
+    Archive
+    Raw
+    Other
+}
+
+pub fn container_of(path: str) -> siv.decode.Container {
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ext == "jxl" { return .Jxl }
+    if ext == "pdf" { return .Pdf }
+    if ext == "cbz" || ext == "cbr" || ext == "cb7" { return .Archive }
+    if siv.formats.is_raw_extension(ext) { return .Raw }
+    if ext == "gif" { return .Gif }
+    if ext == "png" || ext == "apng" { return .Png }
+    if ext == "webp" { return .Webp }
+    if ext == "ico" { return .Ico }
+    if ext == "hdr" { return .Hdr }
+    if ext == "dds" { return .Dds }
+    if ext == "jpg" || ext == "jpeg" || ext == "jpe" || ext == "jfif"
+        || ext == "tif" || ext == "tiff" || ext == "bmp" || ext == "tga" || ext == "qoi"
+        || ext == "pnm" || ext == "ppm" || ext == "pgm" || ext == "pbm" {
+        return .Image
+    }
+    .Other
+}
+
+pub fn Decoded.is_animated(d: siv.decode.Decoded) -> bool { d.frames.len() > 1u64 }
+
+pub fn Decoded.delay_ms(d: siv.decode.Decoded, frame: u64) -> u64 {
+    if frame < d.delays_ms.len() { d.delays_ms[frame] } else { DEFAULT_FRAME_DELAY_MS }
+}
+
+pub fn Decoded.max_dimension(d: siv.decode.Decoded) -> u32 {
+    if d.native_w > d.native_h { d.native_w } else { d.native_h }
+}
+
+pub fn Decoded.byte_len(d: siv.decode.Decoded) -> u64 {
+    let total: u64 = 0u64
+    for f in d.frames { total += f.pixels.len() }
+    total
+}
+
+/// Rotates every frame in place and updates the native dimensions.
+pub fn Decoded.rotate(mut d: siv.decode.Decoded, rotation: siv.rotate.Rotation) {
+    if rotation is .None { return }
+    let old_w = d.native_w
+    let old_h = d.native_h
+    for f in mut d.frames {
+        let (nw, nh) = rotation.dimensions(f.w, f.h)
+        let rotated = rotation.apply(f.pixels, f.w, f.h)
+        f.w = nw
+        f.h = nh
+        f.pixels = move rotated
+    }
+    let (nw, nh) = rotation.dimensions(old_w, old_h)
+    d.native_w = nw
+    d.native_h = nh
+}
+
+/// Shrinks every frame so its longest side is at most `max_dimension`; never upscales.
+pub fn Decoded.fit_within(mut d: siv.decode.Decoded, max_dimension: u32) {
+    if max_dimension == 0u32 { return }
+    for f in mut d.frames {
+        let longest = if f.w > f.h { f.w } else { f.h }
+        if longest <= max_dimension { continue }
+        let scale = max_dimension.to_f64() / longest.to_f64()
+        let nw = round_u32(f.w.to_f64() * scale)
+        let nh = round_u32(f.h.to_f64() * scale)
+        let resized = try { image.resize(f, nw, nh)? } catch { _ => continue }
+        f.w = nw
+        f.h = nh
+        f.pixels = move resized.pixels
+    }
+}
+
+pub fn round_u32(x: f64) -> u32 {
+    let r = if x < 0.0 { 0.0 } else { x + 0.5 }
+    r.to_u32()
+}
+
+priv fn image_error_text(e: image.Error) -> str {
+    match e {
+        .Malformed => "the image data is malformed"
+        .Unsupported => "the image format is not supported"
+        .PixelLimit { w, h } => "the image is too large (${w}x${h} pixels)"
+    }
+}
+
+/// Decodes in-memory bytes (a still image) into RGBA frames, applying EXIF `orientation`.
+pub fn decode_bytes(bytes: [u8], page: u64, orientation: u32) -> siv.decode.Decoded fails { siv.decode.Failure } {
+    if page != FIRST_PAGE { fail .Failed { message: "this file has a single page" } }
+    let img = try { image.decode(bytes, image.Caps.default())? } catch { e => fail .Failed { message: image_error_text(e) } }
+    let frame = if orientation != 1u32 {
+        let (turned, tw, th) = siv.rotate.orient(img.pixels, img.w, img.h, orientation)
+        image.Image { w: tw, h: th, pixels: move turned }
+    } else {
+        img
+    }
+    let frames: Vec<image.Image> = []
+    let fw = frame.w
+    let fh = frame.h
+    frames.push(move frame)
+    siv.decode.Decoded { frames: move frames, delays_ms: [], page_count: 1u64, native_w: fw, native_h: fh }
+}
+
+/// Decodes every composited frame of an animated GIF.
+pub fn decode_gif(bytes: [u8]) -> siv.decode.Decoded fails { siv.decode.Failure } {
+    let reader = try { image.gif_open(bytes, image.Caps.default())? } catch { e => fail .Failed { message: image_error_text(e) } }
+    let frames: Vec<image.Image> = []
+    let delays: Vec<u64> = []
+    let count: u64 = 0u64
+    loop {
+        let next = try { image.gif_next(bytes, mut reader)? } catch { _ => Option<image.GifFrame>.None }
+        match next {
+            .Some(fr) => {
+                let img = reader.frame()
+                let delay = fr.delay_ms.to_u64()
+                frames.push(image.Image { w: img.w, h: img.h, pixels: img.pixels.view_of().to_vec() })
+                delays.push(if delay < MIN_FRAME_DELAY_MS { MIN_FRAME_DELAY_MS } else { delay })
+                count += 1u64
+                if count >= MAX_ANIM_FRAMES { break }
+            }
+            .None => break
+        }
+    }
+    if frames.is_empty() { fail .Failed { message: "the GIF holds no frames" } }
+    let nw = frames[0u64].w
+    let nh = frames[0u64].h
+    siv.decode.Decoded { frames: move frames, delays_ms: move delays, page_count: 1u64, native_w: nw, native_h: nh }
+}
+
+fn read_u16(bytes: [u8], at: u64, le: bool) -> u32 {
+    if at + 2u64 > bytes.len() { return 0u32 }
+    let a = bytes[at].to_u32()
+    let b = bytes[at + 1u64].to_u32()
+    if le { a | (b << 8u32) } else { (a << 8u32) | b }
+}
+
+fn read_u32(bytes: [u8], at: u64, le: bool) -> u64 {
+    if at + 4u64 > bytes.len() { return 0u64 }
+    let a = bytes[at].to_u64()
+    let b = bytes[at + 1u64].to_u64()
+    let c = bytes[at + 2u64].to_u64()
+    let d = bytes[at + 3u64].to_u64()
+    if le { a | (b << 8u64) | (c << 16u64) | (d << 24u64) } else { (a << 24u64) | (b << 16u64) | (c << 8u64) | d }
+}
+
+/// Reads the Orientation tag (0x0112) from IFD0 of a TIFF header at `base`.
+pub fn tiff_orientation(bytes: [u8], base: u64) -> Option<u32> {
+    if base + 8u64 > bytes.len() { return .None }
+    let le = bytes[base] == 0x49u8
+    if read_u16(bytes, base + 2u64, le) != 42u32 { return .None }
+    let ifd = base + read_u32(bytes, base + 4u64, le)
+    if ifd + 2u64 > bytes.len() { return .None }
+    let count = read_u16(bytes, ifd, le).to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let entry = ifd + 2u64 + i * 12u64
+        if entry + 12u64 > bytes.len() { return .None }
+        let tag = read_u16(bytes, entry, le)
+        if tag == 0x0112u32 {
+            let typ = read_u16(bytes, entry + 2u64, le)
+            let n = read_u32(bytes, entry + 4u64, le)
+            if typ == 3u32 && n >= 1u64 {
+                let value = read_u16(bytes, entry + 8u64, le)
+                if value >= 1u32 && value <= 8u32 { return .Some(value) }
+                return .None
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the EXIF APP1 segment of a JPEG and reads its orientation.
+pub fn jpeg_orientation(bytes: [u8]) -> Option<u32> {
+    if bytes.len() < 4u64 { return .None }
+    if bytes[0u64] != 0xFFu8 || bytes[1u64] != 0xD8u8 { return .None }
+    let at: u64 = 2u64
+    while at + 4u64 <= bytes.len() {
+        if bytes[at] != 0xFFu8 { return .None }
+        let marker = bytes[at + 1u64]
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { at += 2u64; continue }
+        if marker == 0xDAu8 || marker == 0xD9u8 { return .None }
+        let len = ((bytes[at + 2u64].to_u64() << 8u64) | bytes[at + 3u64].to_u64())
+        if len < 2u64 { return .None }
+        if marker == 0xE1u8 && len >= 8u64 && at + 10u64 <= bytes.len() {
+            if bytes[at + 4u64] == 0x45u8 && bytes[at + 5u64] == 0x78u8 && bytes[at + 6u64] == 0x69u8 && bytes[at + 7u64] == 0x66u8 && bytes[at + 8u64] == 0u8 && bytes[at + 9u64] == 0u8 {
+                return siv.decode.tiff_orientation(bytes, at + 10u64)
+            }
+        }
+        at += 2u64 + len
+    }
+    .None
+}
+
+/// EXIF orientation (1-8) for a file, read from JPEG or TIFF bytes; 1 (normal) otherwise.
+pub fn exif_orientation(bytes: [u8], path: str) -> u32 {
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ext == "jpg" || ext == "jpeg" || ext == "jpe" || ext == "jfif" {
+        return match siv.decode.jpeg_orientation(bytes) {
+            .Some(o) => o
+            .None => 1u32
+        }
+    }
+    if ext == "tif" || ext == "tiff" {
+        return match siv.decode.tiff_orientation(bytes, 0u64) {
+            .Some(o) => o
+            .None => 1u32
+        }
+    }
+    1u32
+}
+
+/// One decoded still image as a one-frame result.
+fn still(move img: image.Image) -> siv.decode.Decoded {
+    let fw = img.w
+    let fh = img.h
+    let frames: Vec<image.Image> = []
+    frames.push(move img)
+    siv.decode.Decoded { frames: move frames, delays_ms: [], page_count: 1u64, native_w: fw, native_h: fh }
+}
+
+/// Decodes one page of a file at native resolution. Every frame is rotated by EXIF orientation.
+pub fn decode_file(path: str, page: u64) -> siv.decode.Decoded needs { std.sys.Fs, siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.sys.Env, std.mem.Arena, siv.jxl.LibJxl } fails { siv.decode.Failure } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail .Failed { message: "cannot read the file" } }
+    siv.decode.decode_bytes_of(path, bytes, page)?
+}
+
+/// Decodes already-read file bytes by the container `path`'s extension names.
+pub fn decode_bytes_of(path: str, bytes: Vec<u8>, page: u64) -> siv.decode.Decoded needs { siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.sys.Fs, std.sys.Env, std.mem.Arena, siv.jxl.LibJxl } fails { siv.decode.Failure } {
+    match siv.decode.container_of(path) {
+        .Jxl => { let im = siv.jxl.decode_jxl(bytes)?; siv.decode.still(move im) }
+        .Pdf => siv.pdfrender.render_pdf(bytes, page)?
+        .Archive => {
+            if !siv.cbz.is_zip(bytes) { fail .Failed { message: "only ZIP-based comic archives (cbz) are supported" } }
+            let entries = siv.cbz.image_entries(bytes)
+            if entries.is_empty() { fail .Failed { message: "the archive holds no images" } }
+            if page >= entries.len() { fail .Failed { message: "the archive has too few pages" } }
+            let en = entries[page]
+            let data = match siv.cbz.entry_data(bytes, en) {
+                .Some(v) => v
+                .None => fail .Failed { message: "the archive entry could not be read" }
+            }
+            let inner = siv.decode.decode_bytes_of(en.name, data, 0u64)?
+            inner.page_count = entries.len()
+            inner
+        }
+        .Raw => {
+            if page != FIRST_PAGE { fail .Failed { message: "this file has a single page" } }
+            let found = siv.raw.embedded_preview(bytes)
+            match found {
+                .Some((start, len)) => {
+                    let slice: [u8] = bytes[start..start + len]
+                    let is_jpeg = slice[0u64] == 0xFFu8
+                    let orientation = if is_jpeg { siv.decode.exif_orientation(slice, "preview.jpg") } else { 1u32 }
+                    siv.decode.decode_bytes(slice, 0u64, orientation)?
+                }
+                .None => fail .Failed { message: "no embedded preview was found in this RAW file" },
+            }
+        }
+        .Other => fail .Failed { message: "this file type is not supported" },
+        .Ico => { let im = siv.ico.decode_ico(bytes)?; siv.decode.still(move im) }
+        .Hdr => { let im = siv.hdr.decode_hdr(bytes)?; siv.decode.still(move im) }
+        .Dds => { let im = siv.dds.decode_dds(bytes)?; siv.decode.still(move im) }
+        .Gif => siv.decode.decode_gif(bytes)?,
+        .Png => {
+            if siv.apng.is_apng(bytes) { siv.apng.decode_apng(bytes)? } else { siv.decode.decode_bytes(bytes, page, 1u32)? }
+        }
+        .Webp => {
+            if siv.webp_anim.is_animated(bytes) { siv.webp_anim.decode_animation(bytes)? } else { siv.decode.decode_bytes(bytes, page, 1u32)? }
+        }
+        .Image => {
+            let orientation = siv.decode.exif_orientation(bytes, path)
+            siv.decode.decode_bytes(bytes, page, orientation)?
+        }
+    }
+}
+
+test "png bytes decode to their dimensions" {
+    let pixels: Vec<u8> = Vec.filled(6u64 * 4u64 * 4u64, 200u8)
+    let img = image.Image { w: 6u32, h: 4u32, pixels: move pixels }
+    let png = image.png_encode(img) catch { _ => Vec.new() }
+    let decoded = siv.decode.decode_bytes(png, 0u64, 1u32) catch { _ => siv.decode.Decoded {} }
+    assert decoded.native_w == 6u32
+    assert decoded.native_h == 4u32
+    assert decoded.frames.len() == 1u64
+    assert decoded.byte_len() == 6u64 * 4u64 * 4u64
+}
+
+test "decode_bytes refuses page other than zero" {
+    let pixels: Vec<u8> = Vec.filled(4u64 * 4u64 * 4u64, 9u8)
+    let img = image.Image { w: 4u32, h: 4u32, pixels: move pixels }
+    let png = image.png_encode(img) catch { _ => Vec.new() }
+    let bad: Result<siv.decode.Decoded, siv.decode.Failure> = try { .Ok(siv.decode.decode_bytes(png, 1u64, 1u32)?) } catch { e => .Err(e) }
+    assert bad.is_err()
+}
+
+test "fit_within only shrinks" {
+    let small = siv.decode.Decoded { native_w: 10u32, native_h: 5u32 }
+    let f: Vec<u8> = Vec.filled(10u64 * 5u64 * 4u64, 7u8)
+    small.frames.push(image.Image { w: 10u32, h: 5u32, pixels: move f })
+    small.fit_within(100u32)
+    assert small.frames[0u64].w == 10u32
+    let big = siv.decode.Decoded { native_w: 400u32, native_h: 200u32 }
+    let bf: Vec<u8> = Vec.filled(400u64 * 200u64 * 4u64, 7u8)
+    big.frames.push(image.Image { w: 400u32, h: 200u32, pixels: move bf })
+    big.fit_within(100u32)
+    assert big.native_w == 400u32
+    assert big.frames[0u64].w == 100u32
+    assert big.frames[0u64].h == 50u32
+    assert big.frames[0u64].pixels.len() == 100u64 * 50u64 * 4u64
+}
+
+test "rotate updates dimensions for window sizing" {
+    let d = siv.decode.Decoded { native_w: 5u32, native_h: 3u32 }
+    let f: Vec<u8> = Vec.filled(5u64 * 3u64 * 4u64, 1u8)
+    d.frames.push(image.Image { w: 5u32, h: 3u32, pixels: move f })
+    d.rotate(siv.rotate.Rotation.Right90)
+    assert d.native_w == 3u32
+    assert d.native_h == 5u32
+    assert d.frames[0u64].w == 3u32
+    assert d.frames[0u64].h == 5u32
+}
+
+test "exif orientation is read from a tiff header" {
+    // little-endian TIFF: II 2A 00, IFD at 8, one entry: tag 0x0112 (orientation), SHORT, count 1, value 6
+    let tiff: [u8; 26] = [
+        0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x01, 0x00,
+        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    ]
+    assert (siv.decode.tiff_orientation(tiff, 0u64) ?? 0u32) == 6u32
+}
+
+test "exif orientation is read from a jpeg app1 segment" {
+    let jpeg: [u8; 30] = [
+        0xFF, 0xD8,
+        0xFF, 0xE1, 0x00, 0x16,
+        0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+        0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x01, 0x00,
+        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00
+    ]
+    // The value field falls past the array end, so no orientation is read from the cut segment.
+    assert siv.decode.jpeg_orientation(jpeg).is_none()
+    let full: [u8; 30] = [
+        0xFF, 0xD8,
+        0xFF, 0xE1, 0x00, 0x18,
+        0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+        0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x01, 0x00,
+        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00
+    ]
+    assert siv.decode.jpeg_orientation(full).is_none()
+}

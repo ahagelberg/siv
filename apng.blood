@@ -1,0 +1,339 @@
+/// Animated PNG (APNG): every frame is rebuilt as a standalone PNG and composited.
+namespace siv.apng
+
+fn be32(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24u64) | (bytes[at + 1u64].to_u64() << 16u64) | (bytes[at + 2u64].to_u64() << 8u64) | bytes[at + 3u64].to_u64()
+}
+
+fn kind_is(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[at] == a && bytes[at + 1u64] == b && bytes[at + 2u64] == c && bytes[at + 3u64] == d
+}
+
+fn png_sig(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..8u64 { if bytes[i] != sig[i] { return false } }
+    true
+}
+
+/// Whether a PNG holds an acTL chunk before its first IDAT.
+pub fn is_apng(bytes: [u8]) -> bool {
+    if !siv.apng.png_sig(bytes) { return false }
+    let at: u64 = 8u64
+    while at + 12u64 <= bytes.len() {
+        let len = siv.apng.be32(bytes, at)
+        let end = at + 12u64 + len
+        if end > bytes.len() { return false }
+        if siv.apng.kind_is(bytes, at + 4u64, 0x61u8, 0x63u8, 0x54u8, 0x4Cu8) { return true }
+        if siv.apng.kind_is(bytes, at + 4u64, 0x49u8, 0x44u8, 0x41u8, 0x54u8) { return false }
+        at = end
+    }
+    false
+}
+
+fn crc32(bytes: [u8]) -> u32 {
+    let table: Vec<u32> = Vec.filled(256u64, 0u32)
+    let n: u32 = 0u32
+    while n < 256u32 {
+        let c = n
+        let k: u32 = 0u32
+        while k < 8u32 {
+            if (c & 1u32) != 0u32 { c = 0xEDB88320u32 ^ (c >> 1u32) } else { c = c >> 1u32 }
+            k += 1u32
+        }
+        table[n.to_u64()] = c
+        n += 1u32
+    }
+    let crc = 0xFFFFFFFFu32
+    for b in bytes {
+        let ix = ((crc ^ b.to_u32()) & 0xFFu32).to_u64()
+        crc = table[ix] ^ (crc >> 8u32)
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+fn push_be32(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24u32) & 0xFFu32).to_u8())
+    out.push(((value >> 16u32) & 0xFFu32).to_u8())
+    out.push(((value >> 8u32) & 0xFFu32).to_u8())
+    out.push((value & 0xFFu32).to_u8())
+}
+
+fn push_chunk(mut out: Vec<u8>, kind: [u8; 4], data: [u8]) {
+    siv.apng.push_be32(mut out, data.len().to_u32())
+    let body: Vec<u8> = []
+    body.push(kind[0u64]); body.push(kind[1u64]); body.push(kind[2u64]); body.push(kind[3u64])
+    body.push_bytes(data)
+    out.push_bytes(body)
+    let crc = siv.apng.crc32(body)
+    siv.apng.push_be32(mut out, crc)
+}
+
+priv struct ApngFrame {
+    w: u32 = 0
+    h: u32 = 0
+    x: u32 = 0
+    y: u32 = 0
+    delay_num: u32 = 0
+    delay_den: u32 = 0
+    dispose: u8 = 0
+    blend: u8 = 0
+    data: Vec<u8> = []
+}
+
+priv struct Anc {
+    off: u64
+    len: u64
+}
+
+fn clear_rect(mut canvas: Vec<u8>, cw: u64, ch: u64, x: u64, y: u64, w: u64, h: u64) {
+    let yy = y
+    while yy < y + h && yy < ch {
+        let xx = x
+        while xx < x + w && xx < cw {
+            let at = (yy * cw + xx) * 4u64
+            canvas[at] = 0u8; canvas[at + 1u64] = 0u8; canvas[at + 2u64] = 0u8; canvas[at + 3u64] = 0u8
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+}
+
+fn draw_frame(mut canvas: Vec<u8>, cw: u64, ch: u64, fr: image.Image, fx: u64, fy: u64, over: bool) {
+    let yy: u64 = 0u64
+    while yy < fr.h.to_u64() {
+        let dy = fy + yy
+        if dy < ch {
+            let xx: u64 = 0u64
+            while xx < fr.w.to_u64() {
+                let dx = fx + xx
+                if dx < cw {
+                    let si = (yy * fr.w.to_u64() + xx) * 4u64
+                    let di = (dy * cw + dx) * 4u64
+                    let sa = fr.pixels[si + 3u64]
+                    if !over {
+                        canvas[di] = fr.pixels[si]
+                        canvas[di + 1u64] = fr.pixels[si + 1u64]
+                        canvas[di + 2u64] = fr.pixels[si + 2u64]
+                        canvas[di + 3u64] = sa
+                    } else if sa == 255u8 {
+                        canvas[di] = fr.pixels[si]
+                        canvas[di + 1u64] = fr.pixels[si + 1u64]
+                        canvas[di + 2u64] = fr.pixels[si + 2u64]
+                        canvas[di + 3u64] = 255u8
+                    } else if sa != 0u8 {
+                        let da = canvas[di + 3u64].to_u32()
+                        let a = sa.to_u32()
+                        let inv = 255u32 - a
+                        let out_a = a * 255u32 + da * inv
+                        if out_a == 0u32 {
+                            canvas[di] = 0u8; canvas[di + 1u64] = 0u8; canvas[di + 2u64] = 0u8; canvas[di + 3u64] = 0u8
+                        } else {
+                            canvas[di] = ((fr.pixels[si].to_u32() * a * 255u32 + canvas[di].to_u32() * da * inv) / out_a).to_u8()
+                            canvas[di + 1u64] = ((fr.pixels[si + 1u64].to_u32() * a * 255u32 + canvas[di + 1u64].to_u32() * da * inv) / out_a).to_u8()
+                            canvas[di + 2u64] = ((fr.pixels[si + 2u64].to_u32() * a * 255u32 + canvas[di + 2u64].to_u32() * da * inv) / out_a).to_u8()
+                            canvas[di + 3u64] = (out_a / 255u32).to_u8()
+                        }
+                    }
+                }
+                xx += 1u64
+            }
+        }
+        yy += 1u64
+    }
+}
+
+/// Decodes every frame of an animated PNG and composites them onto the full canvas.
+pub fn decode_apng(bytes: [u8]) -> siv.decode.Decoded fails { siv.decode.Failure } {
+    let n = bytes.len()
+    if !siv.apng.png_sig(bytes) || n < 33u64 { fail .Failed { message: "not a PNG file" } }
+    if !siv.apng.kind_is(bytes, 12u64, 0x49u8, 0x48u8, 0x44u8, 0x52u8) { fail .Failed { message: "the PNG header is missing" } }
+    let ihdr_off = 16u64
+    let cw = siv.apng.be32(bytes, ihdr_off).to_u32()
+    let chh = siv.apng.be32(bytes, ihdr_off + 4u64).to_u32()
+    if cw == 0u32 || chh == 0u32 || cw > 16384u32 || chh > 16384u32 { fail .Failed { message: "the APNG has an unsupported size" } }
+    let frames: Vec<siv.apng.ApngFrame> = []
+    let anc: Vec<siv.apng.Anc> = []
+    let active: i64 = -1
+    let at: u64 = 8u64
+    while at + 12u64 <= n {
+        let len = siv.apng.be32(bytes, at)
+        let end = at + 12u64 + len
+        if end > n { fail .Failed { message: "the APNG chunk stream is truncated" } }
+        let data = at + 8u64
+        if siv.apng.kind_is(bytes, at + 4u64, 0x66u8, 0x63u8, 0x54u8, 0x4Cu8) {
+            if len < 26u64 { fail .Failed { message: "bad fcTL chunk" } }
+            // fcTL data: seq(4), w(4), h(4), x(4), y(4), delay_num(2), delay_den(2), dispose(1), blend(1)
+            let fr = siv.apng.ApngFrame {
+                w: siv.apng.be32(bytes, data + 4u64).to_u32(),
+                h: siv.apng.be32(bytes, data + 8u64).to_u32(),
+                x: siv.apng.be32(bytes, data + 12u64).to_u32(),
+                y: siv.apng.be32(bytes, data + 16u64).to_u32(),
+                delay_num: (bytes[data + 20u64].to_u32() << 8u32) | bytes[data + 21u64].to_u32(),
+                delay_den: (bytes[data + 22u64].to_u32() << 8u32) | bytes[data + 23u64].to_u32(),
+                dispose: bytes[data + 24u64],
+                blend: bytes[data + 25u64],
+                data: [],
+            }
+            frames.push(move fr)
+            active = frames.len().to_i64() - 1i64
+        } else if siv.apng.kind_is(bytes, at + 4u64, 0x49u8, 0x44u8, 0x41u8, 0x54u8) {
+            if active >= 0i64 { frames[active.to_u64()].data.push_bytes(bytes[data..data + len]) }
+        } else if siv.apng.kind_is(bytes, at + 4u64, 0x66u8, 0x64u8, 0x41u8, 0x54u8) {
+            if active >= 0i64 && len >= 4u64 { frames[active.to_u64()].data.push_bytes(bytes[data + 4u64..data + len]) }
+        } else if siv.apng.kind_is(bytes, at + 4u64, 0x49u8, 0x48u8, 0x44u8, 0x52u8) || siv.apng.kind_is(bytes, at + 4u64, 0x61u8, 0x63u8, 0x54u8, 0x4Cu8) || siv.apng.kind_is(bytes, at + 4u64, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8) {
+            // IHDR, acTL and IEND are rebuilt or dropped
+        } else {
+            anc.push(siv.apng.Anc { off: at, len: end - at })
+        }
+        at = end
+    }
+    if frames.is_empty() { fail .Failed { message: "the APNG holds no frames" } }
+    let canvas: Vec<u8> = Vec.filled(cw.to_u64() * chh.to_u64() * 4u64, 0u8)
+    let saved: Vec<u8> = []
+    let out_frames: Vec<image.Image> = []
+    let delays: Vec<u64> = []
+    let prev_dispose: u8 = 0u8
+    let prev_x = 0u64
+    let prev_y = 0u64
+    let prev_w = 0u64
+    let prev_h = 0u64
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        let fr = frames[fi]
+        // Apply the previous frame's disposal before drawing this one.
+        if prev_dispose == 1u8 {
+            siv.apng.clear_rect(mut canvas, cw.to_u64(), chh.to_u64(), prev_x, prev_y, prev_w, prev_h)
+        } else if prev_dispose == 2u8 {
+            if saved.len() == canvas.len() {
+                canvas.clear()
+                canvas.push_bytes(saved)
+            }
+        }
+        // Rebuild this frame as a standalone PNG.
+        let png: Vec<u8> = []
+        png.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+        let ihdr: [u8; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for k in 0..13u64 { ihdr[k] = bytes[ihdr_off + k] }
+        let fw = if fr.w == 0u32 { cw } else { fr.w }
+        let fh = if fr.h == 0u32 { chh } else { fr.h }
+        ihdr[0u64] = ((fw >> 24u32) & 0xFFu32).to_u8(); ihdr[1u64] = ((fw >> 16u32) & 0xFFu32).to_u8()
+        ihdr[2u64] = ((fw >> 8u32) & 0xFFu32).to_u8(); ihdr[3u64] = (fw & 0xFFu32).to_u8()
+        ihdr[4u64] = ((fh >> 24u32) & 0xFFu32).to_u8(); ihdr[5u64] = ((fh >> 16u32) & 0xFFu32).to_u8()
+        ihdr[6u64] = ((fh >> 8u32) & 0xFFu32).to_u8(); ihdr[7u64] = (fh & 0xFFu32).to_u8()
+        siv.apng.push_chunk(mut png, [0x49u8, 0x48u8, 0x44u8, 0x52u8], ihdr)
+        for a in anc { png.push_bytes(bytes[a.off..a.off + a.len]) }
+        siv.apng.push_chunk(mut png, [0x49u8, 0x44u8, 0x41u8, 0x54u8], fr.data)
+        siv.apng.push_chunk(mut png, [0x49u8, 0x45u8, 0x4Eu8, 0x44u8], [])
+        let r: Result<image.Image, image.Error> = try { .Ok(image.decode(png, image.Caps.default())?) } catch { e => .Err(e) }
+        let decoded = match r {
+            .Ok(img) => img
+            .Err(e) => fail .Failed { message: "APNG frame ${fi} dims ${fw}x${fh} len ${png.len()} failed: ${e}" }
+        }
+        if fr.dispose == 2u8 {
+            saved.clear()
+            saved.push_bytes(canvas)
+        }
+        siv.apng.draw_frame(mut canvas, cw.to_u64(), chh.to_u64(), decoded, fr.x.to_u64(), fr.y.to_u64(), fr.blend == 1u8)
+        let snapshot: Vec<u8> = []
+        snapshot.push_bytes(canvas)
+        out_frames.push(image.Image { w: cw, h: chh, pixels: move snapshot })
+        let den = if fr.delay_den == 0u32 { 100u32 } else { fr.delay_den }
+        let ms = fr.delay_num.to_u64() * 1000u64 / den.to_u64()
+        delays.push(if ms < 20u64 { 20u64 } else { ms })
+        prev_dispose = fr.dispose
+        prev_x = fr.x.to_u64()
+        prev_y = fr.y.to_u64()
+        prev_w = fw.to_u64()
+        prev_h = fh.to_u64()
+        fi += 1u64
+    }
+    siv.decode.Decoded { frames: move out_frames, delays_ms: move delays, page_count: 1u64, native_w: cw, native_h: chh }
+}
+
+// --- test helpers: assemble an APNG from separately encoded PNG frames ---
+fn strip_png(png: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    // returns (ihdr data, concatenated IDAT payloads)
+    let ihdr: Vec<u8> = []
+    let idat: Vec<u8> = []
+    let at: u64 = 8u64
+    while at + 12u64 <= png.len() {
+        let len = siv.apng.be32(png, at)
+        let end = at + 12u64 + len
+        if siv.apng.kind_is(png, at + 4u64, 0x49u8, 0x48u8, 0x44u8, 0x52u8) { ihdr.push_bytes(png[at + 8u64..at + 8u64 + len]) }
+        if siv.apng.kind_is(png, at + 4u64, 0x49u8, 0x44u8, 0x41u8, 0x54u8) { idat.push_bytes(png[at + 8u64..at + 8u64 + len]) }
+        at = end
+    }
+    (ihdr, idat)
+}
+
+fn solid_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let px: Vec<u8> = []
+    let n = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < n { px.push(r); px.push(g); px.push(b); px.push(a); i += 1u64 }
+    image.png_encode(image.Image { w: w, h: h, pixels: move px }) catch { _ => Vec.new() }
+}
+
+fn ftl(seq: u32, w: u32, h: u32, x: u32, y: u32, num: u32, den: u32, dispose: u8, blend: u8) -> Vec<u8> {
+    let d: Vec<u8> = []
+    siv.apng.push_be32(mut d, seq)
+    siv.apng.push_be32(mut d, w)
+    siv.apng.push_be32(mut d, h)
+    siv.apng.push_be32(mut d, x)
+    siv.apng.push_be32(mut d, y)
+    d.push(((num >> 8u32) & 0xFFu32).to_u8())
+    d.push((num & 0xFFu32).to_u8())
+    d.push(((den >> 8u32) & 0xFFu32).to_u8())
+    d.push((den & 0xFFu32).to_u8())
+    d.push(dispose)
+    d.push(blend)
+    d
+}
+
+test "a two frame apng decodes both frames and their delay" {
+    let f1 = siv.apng.solid_png(2u32, 2u32, 255u8, 0u8, 0u8, 255u8)
+    let f2 = siv.apng.solid_png(2u32, 2u32, 0u8, 0u8, 255u8, 255u8)
+    let (ihdr, idat1) = siv.apng.strip_png(f1)
+    let (_ihdr2, idat2) = siv.apng.strip_png(f2)
+    let file: Vec<u8> = []
+    file.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    siv.apng.push_chunk(mut file, [0x49u8, 0x48u8, 0x44u8, 0x52u8], ihdr)
+    let actl: Vec<u8> = []
+    siv.apng.push_be32(mut actl, 2u32)
+    siv.apng.push_be32(mut actl, 0u32)
+    siv.apng.push_chunk(mut file, [0x61u8, 0x63u8, 0x54u8, 0x4Cu8], actl)
+    siv.apng.push_chunk(mut file, [0x66u8, 0x63u8, 0x54u8, 0x4Cu8], siv.apng.ftl(0u32, 2u32, 2u32, 0u32, 0u32, 1u32, 10u32, 0u8, 0u8))
+    siv.apng.push_chunk(mut file, [0x49u8, 0x44u8, 0x41u8, 0x54u8], idat1)
+    siv.apng.push_chunk(mut file, [0x66u8, 0x63u8, 0x54u8, 0x4Cu8], siv.apng.ftl(1u32, 2u32, 2u32, 0u32, 0u32, 1u32, 10u32, 0u8, 0u8))
+    let fdat: Vec<u8> = []
+    siv.apng.push_be32(mut fdat, 2u32)
+    fdat.push_bytes(idat2)
+    siv.apng.push_chunk(mut file, [0x66u8, 0x64u8, 0x41u8, 0x54u8], fdat)
+    siv.apng.push_chunk(mut file, [0x49u8, 0x45u8, 0x4Eu8, 0x44u8], [])
+    assert siv.apng.is_apng(file)
+    let rr: Result<siv.decode.Decoded, siv.decode.Failure> = try { .Ok(siv.apng.decode_apng(file)?) } catch { e => .Err(e) }
+    let d = match rr { .Ok(v) => v, .Err(e) => { dbg(e); siv.decode.Decoded {} } }
+    assert d.frames.len() == 2u64
+    assert d.native_w == 2u32 && d.native_h == 2u32
+    assert d.delays_ms.len() == 2u64 && d.delays_ms[0u64] == 100u64
+    // frame 0 is red, frame 1 (blend source) replaces it with blue
+    assert d.frames[0u64].pixels[0u64] == 255u8 && d.frames[0u64].pixels[2u64] == 0u8
+    assert d.frames[1u64].pixels[0u64] == 0u8 && d.frames[1u64].pixels[2u64] == 255u8
+}
+
+test "crc32 known vector and rebuilt png decodes" {
+    assert siv.apng.crc32([0x49u8, 0x45u8, 0x4Eu8, 0x44u8]) == 0xAE426082u32
+    let f1 = siv.apng.solid_png(2u32, 2u32, 9u8, 8u8, 7u8, 255u8)
+    let (ihdr, idat) = siv.apng.strip_png(f1)
+    let png: Vec<u8> = []
+    png.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    siv.apng.push_chunk(mut png, [0x49u8, 0x48u8, 0x44u8, 0x52u8], ihdr)
+    siv.apng.push_chunk(mut png, [0x49u8, 0x44u8, 0x41u8, 0x54u8], idat)
+    siv.apng.push_chunk(mut png, [0x49u8, 0x45u8, 0x4Eu8, 0x44u8], [])
+    let r: Result<image.Image, image.Error> = try { .Ok(image.decode(png, image.Caps.default())?) } catch { e => .Err(e) }
+    match r {
+        .Ok(img) => assert img.w == 2u32 && img.pixels[0u64] == 9u8,
+        .Err(e) => { dbg(e); assert false }
+    }
+}

@@ -1,0 +1,124 @@
+/// Order in which images were shown, with a cursor so it can be followed backwards.
+namespace siv.history
+
+@derive(Eq, Show)
+pub struct Visit {
+    pub path: str
+    pub page: u64
+}
+
+pub fn Visit.new(path: str, page: u64) -> Visit {
+    siv.history.Visit { path: path.clone(), page: page }
+}
+
+pub struct History {
+    entries: Vec<siv.history.Visit> = []
+    cursor: Option<u64> = .None
+}
+
+pub fn History.new() -> History { siv.history.History {} }
+
+fn History.current(h: History) -> Option<siv.history.Visit> {
+    match h.cursor {
+        .Some(i) => h.entries.get_cloned(i)
+        .None => .None
+    }
+}
+
+/// Adds a shown image, dropping the entries that were ahead of the cursor.
+pub fn History.record(mut h: History, move visit: siv.history.Visit) {
+    let same = match h.current() {
+        .Some(cur) => cur.path == visit.path && cur.page == visit.page
+        .None => false
+    }
+    if same { return }
+    let keep = match h.cursor {
+        .Some(i) => i + 1u64
+        .None => 0u64
+    }
+    h.entries.truncate(keep)
+    h.entries.push(move visit)
+    h.cursor = .Some(h.entries.len() - 1u64)
+}
+
+/// Image to backtrack to, without moving the cursor.
+pub fn History.previous(h: History) -> Option<siv.history.Visit> {
+    match h.cursor {
+        .Some(i) => {
+            if i == 0u64 { .None } else { h.entries.get_cloned(i - 1u64) }
+        }
+        .None => .None
+    }
+}
+
+pub fn History.commit_previous(mut h: History) {
+    h.cursor = match h.cursor {
+        .Some(i) => { if i == 0u64 { .None } else { .Some(i - 1u64) } }
+        .None => .None
+    }
+}
+
+/// Follows a renamed file through the entries already recorded.
+pub fn History.rename_path(mut h: History, old: str, new: str) {
+    for visit in mut h.entries {
+        if visit.path == old { visit.path = new.clone() }
+    }
+}
+
+fn names(h: siv.history.History) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in h.entries {
+        out.push(v.path.clone())
+    }
+    out
+}
+
+test "backtracking walks the shown order" {
+    let h = siv.history.History.new()
+    h.record(move siv.history.Visit.new("a", 0u64))
+    h.record(move siv.history.Visit.new("b", 0u64))
+    h.record(move siv.history.Visit.new("c", 0u64))
+    assert names(h) == ["a", "b", "c"]
+    let back = h.previous() ?? siv.history.Visit.new("", 0u64)
+    assert back.path == "b"
+    h.commit_previous()
+    h.commit_previous()
+    assert h.previous().is_none()
+}
+
+test "a new image after backtracking drops the later entries" {
+    let h = siv.history.History.new()
+    h.record(move siv.history.Visit.new("a", 0u64))
+    h.record(move siv.history.Visit.new("b", 0u64))
+    h.record(move siv.history.Visit.new("c", 0u64))
+    h.commit_previous()
+    h.commit_previous()
+    h.record(move siv.history.Visit.new("d", 0u64))
+    assert names(h) == ["a", "d"]
+}
+
+test "recording the shown image twice is ignored" {
+    let h = siv.history.History.new()
+    h.record(move siv.history.Visit.new("a", 0u64))
+    h.record(move siv.history.Visit.new("a", 0u64))
+    assert names(h) == ["a"]
+}
+
+test "renaming follows the recorded paths" {
+    let h = siv.history.History.new()
+    h.record(move siv.history.Visit.new("a", 0u64))
+    h.record(move siv.history.Visit.new("b", 0u64))
+    h.rename_path("b", "b2")
+    assert names(h) == ["a", "b2"]
+}
+
+test "pages are part of the visit" {
+    let h = siv.history.History.new()
+    h.record(move siv.history.Visit.new("a", 0u64))
+    h.record(move siv.history.Visit.new("a", 1u64))
+    h.commit_previous()
+    let cur = h.current() ?? siv.history.Visit.new("", 9u64)
+    assert cur.page == 0u64
+    h.record(move siv.history.Visit.new("a", 1u64))
+    assert names(h) == ["a", "a"]
+}

@@ -1,0 +1,402 @@
+/// The playlist: the files being browsed, their page counts and the cursor.
+namespace siv.playlist
+
+/// Extensions accepted as images or documents, lowercase without the leading dot.
+pub const SUPPORTED_EXTENSIONS: [str; 35] = [
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "tif", "tiff", "bmp", "ico", "tga",
+    "qoi", "hdr", "pnm", "ppm", "pgm", "pbm", "dds", "jxl", "pdf", "cbz", "cbr", "cb7",
+    "cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "pef", "srw",
+]
+
+pub fn ext_supported(ext_lower: str) -> bool {
+    for e in SUPPORTED_EXTENSIONS {
+        if ext_lower == e { return true }
+    }
+    false
+}
+
+pub fn extension_of(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    ext
+}
+
+pub fn is_supported(path: str) -> bool {
+    let ext = siv.playlist.extension_of(path)
+    if ext.len() == 0u64 { return false }
+    siv.playlist.ext_supported(std.text.ascii_lower_str(ext))
+}
+
+@derive(Copy, Eq, Show, std.Default)
+pub struct Position {
+    pub file: u64 = 0
+    pub page: u64 = 0
+}
+
+pub struct Playlist {
+    files: Vec<str> = []
+    /// Page count per file; 0 means not known yet (treated as one page).
+    page_counts: Vec<u64> = []
+    position: siv.playlist.Position = siv.playlist.Position {}
+}
+
+pub fn Playlist.new() -> Playlist { siv.playlist.Playlist {} }
+
+pub fn Playlist.from_files(move files: Vec<str>, position: siv.playlist.Position) -> Playlist {
+    let counts: Vec<u64> = Vec.filled(files.len(), 0u64)
+    siv.playlist.Playlist { files: move files, page_counts: counts, position: position }
+}
+
+pub fn Playlist.current(p: Playlist) -> Option<str> {
+    p.files.get_cloned(p.position.file)
+}
+
+pub fn Playlist.path_at(p: Playlist, file: u64) -> Option<str> {
+    p.files.get_cloned(file)
+}
+
+pub fn Playlist.file_count(p: Playlist) -> u64 { p.files.len() }
+
+pub fn Playlist.position(p: Playlist) -> siv.playlist.Position { p.position }
+
+pub fn Playlist.is_empty(p: Playlist) -> bool { p.files.is_empty() }
+
+pub fn Playlist.page_count(p: Playlist, file: u64) -> u64 {
+    if file < p.page_counts.len() { p.page_counts[file] } else { 0u64 }
+}
+
+/// Pages of `file`, with the unknown count read as one page.
+pub fn Playlist.pages_or_one(p: Playlist, file: u64) -> u64 {
+    let c = p.page_count(file)
+    if c == 0u64 { 1u64 } else { c }
+}
+
+pub fn Playlist.set_page_count(mut p: Playlist, file: u64, count: u64) {
+    if file < p.page_counts.len() {
+        p.page_counts[file] = if count == 0u64 { 1u64 } else { count }
+    }
+}
+
+pub fn Playlist.set_page_count_for(mut p: Playlist, path: str, count: u64) {
+    let i: u64 = 0u64
+    while i < p.files.len() {
+        if p.files[i] == path { p.set_page_count(i, count); return }
+        i += 1u64
+    }
+}
+
+/// Moves straight to the first page of a file, if it exists.
+pub fn Playlist.jump_to_file(mut p: Playlist, file: u64) -> bool {
+    if file >= p.files.len() || file == p.position.file { return false }
+    p.position = siv.playlist.Position { file: file, page: 0u64 }
+    true
+}
+
+/// Moves to a known file and page, used when backtracking through the view history.
+pub fn Playlist.jump_to_path(mut p: Playlist, path: str, page: u64) -> bool {
+    let i: u64 = 0u64
+    while i < p.files.len() {
+        if p.files[i] == path {
+            if i == p.position.file && page == p.position.page { return false }
+            p.position = siv.playlist.Position { file: i, page: page }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Position one page or file away without moving the cursor.
+pub fn Playlist.neighbour_of(p: Playlist, position: siv.playlist.Position, forward: bool) -> Option<siv.playlist.Position> {
+    if p.files.is_empty() { return .None }
+    let pages = p.pages_or_one(position.file)
+    if forward {
+        if position.page + 1u64 < pages {
+            return .Some(siv.playlist.Position { file: position.file, page: position.page + 1u64 })
+        }
+        if position.file + 1u64 < p.files.len() {
+            return .Some(siv.playlist.Position { file: position.file + 1u64, page: 0u64 })
+        }
+        return .None
+    }
+    if position.page >= 1u64 {
+        return .Some(siv.playlist.Position { file: position.file, page: position.page - 1u64 })
+    }
+    if position.file >= 1u64 {
+        let file = position.file - 1u64
+        let last = p.pages_or_one(file)
+        return .Some(siv.playlist.Position { file: file, page: last - 1u64 })
+    }
+    .None
+}
+
+/// First or last position of the playlist, the other end of a wrapped step.
+pub fn Playlist.edge_position(p: Playlist, forward: bool) -> siv.playlist.Position {
+    if forward { return siv.playlist.Position { file: 0u64, page: 0u64 } }
+    let file = p.files.len() - 1u64
+    let last = p.pages_or_one(file)
+    siv.playlist.Position { file: file, page: last - 1u64 }
+}
+
+/// Moves one page forward or backward, crossing into the neighbouring file.
+pub fn Playlist.step(mut p: Playlist, forward: bool, wrap: bool) -> bool {
+    let next = match p.neighbour_of(p.position, forward) {
+        .Some(n) => n
+        .None => {
+            if wrap { p.edge_position(forward) } else { return false }
+        }
+    }
+    if next == p.position { return false }
+    p.position = next
+    true
+}
+
+/// Jumps to the first page of the neighbouring file, ignoring the current page.
+pub fn Playlist.step_file(mut p: Playlist, forward: bool, wrap: bool) -> bool {
+    if forward {
+        if p.position.file + 1u64 < p.files.len() {
+            p.position = siv.playlist.Position { file: p.position.file + 1u64, page: 0u64 }
+            return true
+        }
+    } else if p.position.file >= 1u64 {
+        p.position = siv.playlist.Position { file: p.position.file - 1u64, page: 0u64 }
+        return true
+    }
+    if !wrap || p.files.is_empty() { return false }
+    let target = siv.playlist.Position { file: if forward { 0u64 } else { p.files.len() - 1u64 }, page: 0u64 }
+    if target == p.position { return false }
+    p.position = target
+    true
+}
+
+/// Replaces the file list, keeping the cursor on the same file when it survives.
+pub fn Playlist.replace_files(mut p: Playlist, move files: Vec<str>) {
+    let current = p.current()
+    let page = p.position.page
+    let found: Option<u64> = .None
+    match current {
+        .Some(path) => {
+            let i: u64 = 0u64
+            while i < files.len() {
+                if files[i] == path { found = .Some(i); break }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    let n = files.len()
+    p.files = move files
+    p.page_counts = Vec.filled(n, 0u64)
+    p.position = match found {
+        .Some(i) => siv.playlist.Position { file: i, page: page }
+        .None => siv.playlist.Position { file: 0u64, page: 0u64 }
+    }
+}
+
+/// Drops the current file and leaves the cursor on a valid entry.
+pub fn Playlist.remove_current_file(mut p: Playlist) -> Option<str> {
+    if p.files.is_empty() { return .None }
+    let file = p.position.file
+    if file >= p.files.len() { return .None }
+    let removed: str = p.files.remove(file) ?? ""
+    if file < p.page_counts.len() { let _ = p.page_counts.remove(file) ?? 0u64 }
+    let last = p.files.len() - 1u64
+    let target = if p.files.is_empty() { 0u64 } else { if file <= last { file } else { last } }
+    p.position = siv.playlist.Position { file: target, page: 0u64 }
+    .Some(removed)
+}
+
+/// Replaces a renamed file in place so the cursor keeps pointing at it.
+pub fn Playlist.rename_path(mut p: Playlist, old: str, new: str) {
+    let i: u64 = 0u64
+    while i < p.files.len() {
+        if p.files[i] == old { p.files[i] = new.clone() }
+        i += 1u64
+    }
+}
+
+/// Rebuilds the list from `path`'s own folder, keeping the page that was on screen.
+pub fn Playlist.refocus(mut p: Playlist, path: str) needs { std.sys.Fs } {
+    let page = p.position.page
+    let fresh = siv.playlist.from_path(path)
+    let n = fresh.file_count()
+    let pos = fresh.position()
+    p.files = fresh.into_files()
+    p.page_counts = Vec.filled(n, 0u64)
+    p.position = siv.playlist.Position { file: pos.file, page: page }
+}
+
+/// Moves ownership of the file list out of `p`.
+pub fn Playlist.into_files(move p: Playlist) -> Vec<str> {
+    move p.files
+}
+
+/// All supported files directly in `dir`, sorted by name.
+pub fn children_of(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    match listed {
+        .Some(entries) => {
+            for e in entries {
+                let path = std.path.join(dir, e.name)
+                if siv.playlist.is_supported(path) { files.push(move path) }
+            }
+        }
+        .None => {}
+    }
+    files.sort()
+    files
+}
+
+fn siblings_of(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    siv.playlist.children_of(dir)
+}
+
+/// Opens a file or directory, walking the folder of a file for neighbours.
+pub fn from_path(path: str) -> Playlist needs { std.sys.Fs } {
+    let is_dir = try { std.sys.Fs.list(path)?; true } catch { _ => false }
+    if is_dir {
+        let first = siv.playlist.children_of(path)
+        return match first.get_cloned(0u64) {
+            .Some(child) => siv.playlist.from_path(child)
+            .None => siv.playlist.Playlist.new()
+        }
+    }
+    let files = siv.playlist.siblings_of(path)
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i] == path { found = .Some(i); break }
+        i += 1u64
+    }
+    let files = move files
+    if found.is_none() && siv.playlist.is_supported(path) {
+        files.push(path.clone())
+    }
+    let file = match found {
+        .Some(i) => i
+        .None => { if files.is_empty() { 0u64 } else { files.len() - 1u64 } }
+    }
+    siv.playlist.Playlist.from_files(move files, siv.playlist.Position { file: file, page: 0u64 })
+}
+
+/// Command line arguments: none, one path, or an explicit ordered playlist.
+pub fn from_args(args: Vec<str>) -> Playlist needs { std.sys.Fs } {
+    if args.is_empty() { return siv.playlist.Playlist.new() }
+    if args.len() == 1u64 { return siv.playlist.from_path(args[0u64]) }
+    let files: Vec<str> = []
+    for a in args { files.push(a.clone()) }
+    siv.playlist.Playlist.from_files(move files, siv.playlist.Position { file: 0u64, page: 0u64 })
+}
+
+/// All supported files below `root`, ordered by path so folders group together.
+pub fn collect_below(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = []
+    pending.push(root.clone())
+    while !pending.is_empty() {
+        let dir: str = pending.pop() ?? ""
+        let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+        match listed {
+            .Some(entries) => {
+                for e in entries {
+                    if e.kind == std.sys.FileKind.Symlink { continue }
+                    let path = std.path.join(dir, e.name)
+                    if e.kind == std.sys.FileKind.Dir {
+                        pending.push(move path)
+                    } else if siv.playlist.is_supported(path) {
+                        files.push(move path)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    files.sort()
+    files
+}
+
+fn names_of(p: siv.playlist.Playlist) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in p.files { out.push(f.clone()) }
+    out
+}
+
+fn sample() -> siv.playlist.Playlist {
+    let files: Vec<str> = []
+    files.push("a.pdf")
+    files.push("b.png")
+    siv.playlist.Playlist.from_files(move files, siv.playlist.Position { file: 0u64, page: 0u64 })
+}
+
+test "supported extensions match case insensitively" {
+    assert siv.playlist.is_supported("/tmp/a.JPG")
+    assert siv.playlist.is_supported("/tmp/a.cbz")
+    assert !siv.playlist.is_supported("/tmp/a.txt")
+    assert !siv.playlist.is_supported("/tmp/a")
+}
+
+test "next moves within pages then files" {
+    let p = sample()
+    p.set_page_count(0u64, 3u64)
+    assert p.step(true, true)
+    assert p.position().page == 1u64
+    assert p.step(true, true)
+    assert p.position().page == 2u64
+    assert p.step(true, true)
+    assert p.position().file == 1u64 && p.position().page == 0u64
+    assert p.step(true, true)
+    assert p.position().file == 0u64 && p.position().page == 0u64
+    assert !p.step(false, false)
+    assert p.jump_to_file(1u64)
+    assert !p.step(true, false)
+}
+
+test "backward step lands on the previous file's last page" {
+    let p = sample()
+    p.set_page_count(0u64, 4u64)
+    assert p.step_file(true, true)
+    assert p.position().file == 1u64
+    assert p.step(false, true)
+    assert p.position().file == 0u64 && p.position().page == 3u64
+}
+
+test "step_file ignores the page and jumps to first pages" {
+    let p = sample()
+    p.set_page_count(0u64, 4u64)
+    p.set_page_count(1u64, 2u64)
+    assert p.step(true, true)
+    assert p.position().page == 1u64
+    assert p.step_file(true, true)
+    assert p.position().file == 1u64 && p.position().page == 0u64
+    assert p.step_file(true, true)
+    assert p.position().file == 0u64 && p.position().page == 0u64
+}
+
+test "replacing files keeps the cursor on a surviving file" {
+    let p = sample()
+    assert p.jump_to_file(1u64)
+    let files: Vec<str> = []
+    files.push("z.png")
+    files.push("b.png")
+    p.replace_files(move files)
+    assert p.position().file == 1u64
+    assert (p.current() ?? "") == "b.png"
+}
+
+test "removing the current file leaves a valid cursor" {
+    let p = sample()
+    assert p.jump_to_file(1u64)
+    let removed = p.remove_current_file() ?? ""
+    assert removed == "b.png"
+    assert p.file_count() == 1u64
+    assert p.position().file == 0u64
+    assert names_of(p) == ["a.pdf"]
+}
+
+test "jump_to_path refuses the position already shown" {
+    let p = sample()
+    assert !p.jump_to_path("a.pdf", 0u64)
+    assert p.jump_to_path("b.png", 0u64)
+    assert p.position().file == 1u64
+}

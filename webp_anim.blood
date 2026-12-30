@@ -1,0 +1,286 @@
+/// Animated WebP (VP8X + ANIM + ANMF): each frame is rebuilt as a standalone WebP and composited.
+namespace siv.webp_anim
+
+fn le16(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) }
+
+fn le24(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) }
+
+fn le32(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32) }
+
+fn tag(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    at + 4u64 <= bytes.len() && bytes[at] == a && bytes[at + 1u64] == b && bytes[at + 2u64] == c && bytes[at + 3u64] == d
+}
+
+fn riff_webp(bytes: [u8]) -> bool {
+    bytes.len() >= 16u64 && siv.webp_anim.tag(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) && siv.webp_anim.tag(bytes, 8u64, 0x57u8, 0x45u8, 0x42u8, 0x50u8)
+}
+
+/// Whether the file is a RIFF/WEBP whose VP8X flags mark an animation.
+pub fn is_animated(bytes: [u8]) -> bool {
+    if !siv.webp_anim.riff_webp(bytes) { return false }
+    let at: u64 = 12u64
+    while at + 8u64 <= bytes.len() {
+        let size = siv.webp_anim.le32(bytes, at + 4u64).to_u64()
+        let payload = at + 8u64
+        if payload + size > bytes.len() { return false }
+        if siv.webp_anim.tag(bytes, at, 0x56u8, 0x50u8, 0x38u8, 0x58u8) && size >= 1u64 {
+            return (bytes[payload] & 0x02u8) != 0u8
+        }
+        if siv.webp_anim.tag(bytes, at, 0x41u8, 0x4Eu8, 0x4Du8, 0x46u8) { return true }
+        at = payload + size + (size % 2u64)
+    }
+    false
+}
+
+priv struct Frame {
+    x: u64 = 0
+    y: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    duration: u64 = 0
+    dispose: bool = false
+    no_blend: bool = false
+    /// Missing sub-chunks of this frame (payload of ALPH and VP8/VP8L), already padded.
+    chunks: Vec<u8> = []
+    has_alpha: bool = false
+}
+
+fn push_le32(mut out: Vec<u8>, value: u64) {
+    out.push((value & 0xFFu64).to_u8())
+    out.push(((value >> 8u64) & 0xFFu64).to_u8())
+    out.push(((value >> 16u64) & 0xFFu64).to_u8())
+    out.push(((value >> 24u64) & 0xFFu64).to_u8())
+}
+
+/// Builds a standalone extended WebP around the frame's sub-chunks.
+fn standalone(fr: siv.webp_anim.Frame, with_vp8x: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if with_vp8x {
+        body.push_bytes([0x56u8, 0x50u8, 0x38u8, 0x58u8])
+        siv.webp_anim.push_le32(mut body, 10u64)
+        body.push(if fr.has_alpha { 0x10u8 } else { 0x00u8 })
+        body.push(0u8); body.push(0u8); body.push(0u8)
+        let w = (fr.w - 1u64)
+        let h = (fr.h - 1u64)
+        body.push((w & 0xFFu64).to_u8()); body.push(((w >> 8u64) & 0xFFu64).to_u8()); body.push(((w >> 16u64) & 0xFFu64).to_u8())
+        body.push((h & 0xFFu64).to_u8()); body.push(((h >> 8u64) & 0xFFu64).to_u8()); body.push(((h >> 16u64) & 0xFFu64).to_u8())
+    }
+    body.push_bytes(fr.chunks)
+    let out: Vec<u8> = []
+    out.push_bytes([0x52u8, 0x49u8, 0x46u8, 0x46u8])
+    siv.webp_anim.push_le32(mut out, body.len() + 4u64)
+    out.push_bytes([0x57u8, 0x45u8, 0x42u8, 0x50u8])
+    out.push_bytes(body)
+    out
+}
+
+fn clear_rect(mut canvas: Vec<u8>, cw: u64, ch: u64, x: u64, y: u64, w: u64, h: u64) {
+    let yy = y
+    while yy < y + h && yy < ch {
+        let xx = x
+        while xx < x + w && xx < cw {
+            let at = (yy * cw + xx) * 4u64
+            canvas[at] = 0u8; canvas[at + 1u64] = 0u8; canvas[at + 2u64] = 0u8; canvas[at + 3u64] = 0u8
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+}
+
+fn draw_frame(mut canvas: Vec<u8>, cw: u64, ch: u64, fr: image.Image, fx: u64, fy: u64, over: bool) {
+    let yy: u64 = 0u64
+    while yy < fr.h.to_u64() {
+        let dy = fy + yy
+        if dy < ch {
+            let xx: u64 = 0u64
+            while xx < fr.w.to_u64() {
+                let dx = fx + xx
+                if dx < cw {
+                    let si = (yy * fr.w.to_u64() + xx) * 4u64
+                    let di = (dy * cw + dx) * 4u64
+                    let sa = fr.pixels[si + 3u64]
+                    if !over || sa == 255u8 {
+                        canvas[di] = fr.pixels[si]
+                        canvas[di + 1u64] = fr.pixels[si + 1u64]
+                        canvas[di + 2u64] = fr.pixels[si + 2u64]
+                        canvas[di + 3u64] = if over { 255u8 } else { sa }
+                    } else if sa != 0u8 {
+                        let da = canvas[di + 3u64].to_u32()
+                        let a = sa.to_u32()
+                        let inv = 255u32 - a
+                        let out_a = a * 255u32 + da * inv
+                        if out_a == 0u32 {
+                            canvas[di] = 0u8; canvas[di + 1u64] = 0u8; canvas[di + 2u64] = 0u8; canvas[di + 3u64] = 0u8
+                        } else {
+                            canvas[di] = ((fr.pixels[si].to_u32() * a * 255u32 + canvas[di].to_u32() * da * inv) / out_a).to_u8()
+                            canvas[di + 1u64] = ((fr.pixels[si + 1u64].to_u32() * a * 255u32 + canvas[di + 1u64].to_u32() * da * inv) / out_a).to_u8()
+                            canvas[di + 2u64] = ((fr.pixels[si + 2u64].to_u32() * a * 255u32 + canvas[di + 2u64].to_u32() * da * inv) / out_a).to_u8()
+                            canvas[di + 3u64] = (out_a / 255u32).to_u8()
+                        }
+                    }
+                }
+                xx += 1u64
+            }
+        }
+        yy += 1u64
+    }
+}
+
+/// Decodes every frame of an animated WebP and composites them onto the canvas.
+pub fn decode_animation(bytes: [u8]) -> siv.decode.Decoded fails { siv.decode.Failure } {
+    if !siv.webp_anim.riff_webp(bytes) { fail .Failed { message: "not a WebP file" } }
+    let canvas_w = 0u64
+    let canvas_h = 0u64
+    let frames: Vec<siv.webp_anim.Frame> = []
+    let at: u64 = 12u64
+    while at + 8u64 <= bytes.len() {
+        let size = siv.webp_anim.le32(bytes, at + 4u64).to_u64()
+        let payload = at + 8u64
+        if payload + size > bytes.len() { fail .Failed { message: "the WebP chunk stream is truncated" } }
+        if siv.webp_anim.tag(bytes, at, 0x56u8, 0x50u8, 0x38u8, 0x58u8) && size >= 10u64 {
+            canvas_w = siv.webp_anim.le24(bytes, payload + 4u64).to_u64() + 1u64
+            canvas_h = siv.webp_anim.le24(bytes, payload + 7u64).to_u64() + 1u64
+        } else if siv.webp_anim.tag(bytes, at, 0x41u8, 0x4Eu8, 0x4Du8, 0x46u8) {
+            if size < 16u64 { fail .Failed { message: "bad ANMF chunk" } }
+            let fr = siv.webp_anim.Frame {
+                x: siv.webp_anim.le24(bytes, payload).to_u64() * 2u64,
+                y: siv.webp_anim.le24(bytes, payload + 3u64).to_u64() * 2u64,
+                w: siv.webp_anim.le24(bytes, payload + 6u64).to_u64() + 1u64,
+                h: siv.webp_anim.le24(bytes, payload + 9u64).to_u64() + 1u64,
+                duration: siv.webp_anim.le24(bytes, payload + 12u64).to_u64(),
+                dispose: (bytes[payload + 15u64] & 0x01u8) != 0u8,
+                no_blend: (bytes[payload + 15u64] & 0x02u8) != 0u8,
+                chunks: [],
+                has_alpha: false,
+            }
+            let sub = payload + 16u64
+            let end = payload + size
+            while sub + 8u64 <= end {
+                let ssize = siv.webp_anim.le32(bytes, sub + 4u64).to_u64()
+                let padded = ssize + (ssize % 2u64)
+                if sub + 8u64 + ssize > end { break }
+                if siv.webp_anim.tag(bytes, sub, 0x41u8, 0x4Cu8, 0x50u8, 0x48u8) { fr.has_alpha = true }
+                if siv.webp_anim.tag(bytes, sub, 0x41u8, 0x4Cu8, 0x50u8, 0x48u8) || siv.webp_anim.tag(bytes, sub, 0x56u8, 0x50u8, 0x38u8, 0x20u8) || siv.webp_anim.tag(bytes, sub, 0x56u8, 0x50u8, 0x38u8, 0x4Cu8) {
+                    fr.chunks.push_bytes(bytes[sub..sub + 8u64 + ssize])
+                    if padded > ssize && sub + 8u64 + ssize < end { fr.chunks.push(0u8) }
+                }
+                sub += 8u64 + padded
+            }
+            frames.push(move fr)
+        }
+        at = payload + size + (size % 2u64)
+    }
+    if frames.is_empty() { fail .Failed { message: "the WebP file holds no animation frames" } }
+    if canvas_w == 0u64 || canvas_h == 0u64 {
+        canvas_w = frames[0u64].w
+        canvas_h = frames[0u64].h
+    }
+    if canvas_w == 0u64 || canvas_h == 0u64 || canvas_w > 16384u64 || canvas_h > 16384u64 { fail .Failed { message: "the animated WebP has an unsupported size" } }
+    let canvas: Vec<u8> = Vec.filled(canvas_w * canvas_h * 4u64, 0u8)
+    let out_frames: Vec<image.Image> = []
+    let delays: Vec<u64> = []
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        let fr = frames[fi]
+        let with_vp8x: Result<image.Image, image.Error> = try { .Ok(image.decode(siv.webp_anim.standalone(fr, true), image.Caps.default())?) } catch { e => .Err(e) }
+        let decoded = match with_vp8x {
+            .Ok(img) => img
+            .Err(_) => {
+                let plain: Result<image.Image, image.Error> = try { .Ok(image.decode(siv.webp_anim.standalone(fr, false), image.Caps.default())?) } catch { e => .Err(e) }
+                match plain {
+                    .Ok(img) => img
+                    .Err(e) => fail .Failed { message: "WebP frame ${fi} could not be decoded: ${e}" }
+                }
+            }
+        }
+        siv.webp_anim.draw_frame(mut canvas, canvas_w, canvas_h, decoded, fr.x, fr.y, !fr.no_blend)
+        let snapshot: Vec<u8> = []
+        snapshot.push_bytes(canvas)
+        out_frames.push(image.Image { w: canvas_w.to_u32(), h: canvas_h.to_u32(), pixels: move snapshot })
+        delays.push(if fr.duration < 20u64 { 20u64 } else { fr.duration })
+        if fr.dispose { siv.webp_anim.clear_rect(mut canvas, canvas_w, canvas_h, fr.x, fr.y, fr.w, fr.h) }
+        fi += 1u64
+    }
+    siv.decode.Decoded { frames: move out_frames, delays_ms: move delays, page_count: 1u64, native_w: canvas_w.to_u32(), native_h: canvas_h.to_u32() }
+}
+
+// --- test helpers ---
+fn sub_chunks(webp: Vec<u8>) -> Vec<u8> {
+    // Everything after the 12-byte RIFF header, minus any VP8X chunk
+    let out: Vec<u8> = []
+    let at: u64 = 12u64
+    while at + 8u64 <= webp.len() {
+        let size = siv.webp_anim.le32(webp, at + 4u64).to_u64()
+        let padded = size + (size % 2u64)
+        if siv.webp_anim.tag(webp, at, 0x56u8, 0x50u8, 0x38u8, 0x58u8) {
+            at += 8u64 + padded
+            continue
+        }
+        out.push_bytes(webp[at..at + 8u64 + size])
+        if padded > size { out.push(0u8) }
+        at += 8u64 + padded
+    }
+    out
+}
+
+fn solid_webp(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let px: Vec<u8> = []
+    let n = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < n { px.push(r); px.push(g); px.push(b); px.push(a); i += 1u64 }
+    image.webp_encode(image.Image { w: w, h: h, pixels: move px }) catch { _ => Vec.new() }
+}
+
+fn chunk(mut bytes: Vec<u8>, kind: [u8; 4], payload: Vec<u8>) {
+    bytes.push_bytes(kind)
+    siv.webp_anim.push_le32(mut bytes, payload.len())
+    bytes.push_bytes(payload)
+    if payload.len() % 2u64 == 1u64 { bytes.push(0u8) }
+}
+
+fn anmf(w: u64, h: u64, duration: u64, sub: Vec<u8>) -> Vec<u8> {
+    let p: Vec<u8> = []
+    let z: u64 = 0u64
+    while z < 6u64 { p.push(0u8); z += 1u64 }   // x = y = 0
+    let wm = w - 1u64
+    let hm = h - 1u64
+    p.push((wm & 0xFFu64).to_u8()); p.push(((wm >> 8u64) & 0xFFu64).to_u8()); p.push(((wm >> 16u64) & 0xFFu64).to_u8())
+    p.push((hm & 0xFFu64).to_u8()); p.push(((hm >> 8u64) & 0xFFu64).to_u8()); p.push(((hm >> 16u64) & 0xFFu64).to_u8())
+    p.push((duration & 0xFFu64).to_u8()); p.push(((duration >> 8u64) & 0xFFu64).to_u8()); p.push(((duration >> 16u64) & 0xFFu64).to_u8())
+    p.push(0x02u8)   // no-blend
+    p.push_bytes(sub)
+    p
+}
+
+fn animated_test_file() -> Vec<u8> {
+    let f1 = siv.webp_anim.solid_webp(2u32, 2u32, 255u8, 0u8, 0u8, 255u8)
+    let f2 = siv.webp_anim.solid_webp(2u32, 2u32, 0u8, 0u8, 255u8, 255u8)
+    let body: Vec<u8> = []
+    body.push_bytes([0x56u8, 0x50u8, 0x38u8, 0x58u8])
+    siv.webp_anim.push_le32(mut body, 10u64)
+    body.push(0x02u8)
+    body.push(0u8); body.push(0u8); body.push(0u8)
+    body.push(1u8); body.push(0u8); body.push(0u8)   // canvas 2x2
+    body.push(1u8); body.push(0u8); body.push(0u8)
+    siv.webp_anim.chunk(mut body, [0x41u8, 0x4Eu8, 0x49u8, 0x4Du8], [0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    siv.webp_anim.chunk(mut body, [0x41u8, 0x4Eu8, 0x4Du8, 0x46u8], siv.webp_anim.anmf(2u64, 2u64, 150u64, siv.webp_anim.sub_chunks(f1)))
+    siv.webp_anim.chunk(mut body, [0x41u8, 0x4Eu8, 0x4Du8, 0x46u8], siv.webp_anim.anmf(2u64, 2u64, 250u64, siv.webp_anim.sub_chunks(f2)))
+    let out: Vec<u8> = []
+    out.push_bytes([0x52u8, 0x49u8, 0x46u8, 0x46u8])
+    siv.webp_anim.push_le32(mut out, body.len() + 4u64)
+    out.push_bytes([0x57u8, 0x45u8, 0x42u8, 0x50u8])
+    out.push_bytes(body)
+    out
+}
+
+test "a two frame animated webp decodes both frames and delays" {
+    let file = siv.webp_anim.animated_test_file()
+    assert siv.webp_anim.is_animated(file)
+    let r: Result<siv.decode.Decoded, siv.decode.Failure> = try { .Ok(siv.webp_anim.decode_animation(file)?) } catch { e => .Err(e) }
+    let d = match r { .Ok(v) => v, .Err(e) => { dbg(e); siv.decode.Decoded {} } }
+    assert d.frames.len() == 2u64
+    assert d.native_w == 2u32 && d.native_h == 2u32
+    assert d.delays_ms[0u64] == 150u64 && d.delays_ms[1u64] == 250u64
+    assert d.frames[0u64].pixels[0u64] == 255u8 && d.frames[0u64].pixels[2u64] == 0u8
+    assert d.frames[1u64].pixels[0u64] == 0u8 && d.frames[1u64].pixels[2u64] == 255u8
+}

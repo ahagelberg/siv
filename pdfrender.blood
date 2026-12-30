@@ -1,0 +1,75 @@
+/// PDF page rendering through poppler-glib and cairo (system libraries, linked from vendor/lib).
+namespace siv.pdfrender
+
+pub extern service Poppler {
+    fn document_new_from_data(@ptr data: [u8], length: i32, password: u64, error: u64) -> u64 = "poppler_document_new_from_data"
+    fn document_get_n_pages(doc: u64) -> i32 = "poppler_document_get_n_pages"
+    fn document_get_page(doc: u64, index: i32) -> u64 = "poppler_document_get_page"
+    fn page_get_size(page: u64, mut width: f64, mut height: f64) = "poppler_page_get_size"
+    fn page_render(page: u64, cr: u64) = "poppler_page_render"
+    fn g_object_unref(obj: u64) = "g_object_unref"
+}
+
+pub extern service Cairo {
+    fn image_surface_create(format: i32, width: i32, height: i32) -> u64 = "cairo_image_surface_create"
+    fn surface_destroy(surface: u64) = "cairo_surface_destroy"
+    fn create(target: u64) -> u64 = "cairo_create"
+    fn destroy(cr: u64) = "cairo_destroy"
+    fn set_source_rgb(cr: u64, r: f64, g: f64, b: f64) = "cairo_set_source_rgb"
+    fn paint(cr: u64) = "cairo_paint"
+    fn scale(cr: u64, sx: f64, sy: f64) = "cairo_scale"
+    fn surface_write_to_png(surface: u64, filename: std.ffi.CStr) -> i32 = "cairo_surface_write_to_png"
+}
+
+const CAIRO_FORMAT_RGB24: i32 = 1
+const MAX_RENDER_PIXELS: u64 = 24000000
+const TARGET_LONGEST_SIDE: f64 = 1600.0
+
+/// Renders one page of a PDF document; `page_count` carries the document's page count.
+pub fn render_pdf(bytes: Vec<u8>, page: u64) -> siv.decode.Decoded needs { siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.sys.Fs, std.sys.Env, std.mem.Arena } fails { siv.decode.Failure } {
+    if bytes.len() < 5u64 { fail .Failed { message: "not a PDF document" } }
+    let doc = siv.pdfrender.Poppler.document_new_from_data(bytes, bytes.len().to_i32(), 0u64, 0u64)
+    if doc == 0u64 { fail .Failed { message: "the PDF document could not be opened" } }
+    defer siv.pdfrender.Poppler.g_object_unref(doc)
+    let count = siv.pdfrender.Poppler.document_get_n_pages(doc)
+    if count <= 0i32 { fail .Failed { message: "the PDF document has no pages" } }
+    if page >= count.to_u64() { fail .Failed { message: "the PDF has only ${count} pages" } }
+    let pg = siv.pdfrender.Poppler.document_get_page(doc, page.to_i32())
+    if pg == 0u64 { fail .Failed { message: "the PDF page could not be loaded" } }
+    defer siv.pdfrender.Poppler.g_object_unref(pg)
+    let pw = 0.0f64
+    let ph = 0.0f64
+    siv.pdfrender.Poppler.page_get_size(pg, mut pw, mut ph)
+    if !(pw > 0.0) || !(ph > 0.0) { fail .Failed { message: "the PDF page has no size" } }
+    let longest = if pw > ph { pw } else { ph }
+    let scale = TARGET_LONGEST_SIDE / longest
+    let w = (pw * scale + 0.5).to_i32()
+    let h = (ph * scale + 0.5).to_i32()
+    if w < 1i32 || h < 1i32 { fail .Failed { message: "the PDF page has no size" } }
+    while w.to_u64() * h.to_u64() > MAX_RENDER_PIXELS {
+        scale = scale * 0.8
+        w = (pw * scale + 0.5).to_i32()
+        h = (ph * scale + 0.5).to_i32()
+        if w < 1i32 || h < 1i32 { fail .Failed { message: "the PDF page is too large to render" } }
+    }
+    let surface = siv.pdfrender.Cairo.image_surface_create(CAIRO_FORMAT_RGB24, w, h)
+    if surface == 0u64 { fail .Failed { message: "the PDF render surface could not be created" } }
+    defer siv.pdfrender.Cairo.surface_destroy(surface)
+    let cr = siv.pdfrender.Cairo.create(surface)
+    if cr == 0u64 { fail .Failed { message: "the PDF render context could not be created" } }
+    siv.pdfrender.Cairo.set_source_rgb(cr, 1.0, 1.0, 1.0)
+    siv.pdfrender.Cairo.paint(cr)
+    siv.pdfrender.Cairo.scale(cr, scale, scale)
+    siv.pdfrender.Poppler.page_render(pg, cr)
+    siv.pdfrender.Cairo.destroy(cr)
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(tmp, "siv-pdf-${std.perf.now_ns()}.png")
+    let cpath = std.ffi.CStr.from_str(path) catch { _ => fail .Failed { message: "the temp path is not usable" } }
+    let status = siv.pdfrender.Cairo.surface_write_to_png(surface, cpath)
+    if status != 0i32 { fail .Failed { message: "the rendered PDF page could not be encoded" } }
+    let png = try { std.sys.Fs.read(path)? } catch { _ => fail .Failed { message: "the rendered PDF page could not be read back" } }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    let out = siv.decode.decode_bytes(png, 0u64, 1u32)?
+    out.page_count = count.to_u64()
+    out
+}

@@ -1,0 +1,163 @@
+/// Renders the visible part of a decoded image into a viewport-sized RGBA8 buffer: black
+/// background, the image placed and scaled by the view state, filtered when shrunk.
+namespace siv.compose
+
+pub fn ceil_u64(x: f32) -> u64 {
+    if !(x > 0.0) { return 0u64 }
+    let i = x.to_u64()
+    if i.to_f32() < x { i + 1u64 } else { i }
+}
+
+pub fn round_u32(x: f32) -> u32 {
+    if !(x > 0.0) { return 1u32 }
+    (x + 0.5).to_u32()
+}
+
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+fn sample_index(f: f32, n: u32) -> u32 {
+    if !(f > 0.0) { return 0u32 }
+    let i = f.to_u32()
+    if i >= n { n - 1u32 } else { i }
+}
+
+/// Renders `src` into `vw` x `vh` RGBA8 pixels in `out` (which is cleared and resized).
+pub fn render(src: image.Image, view: siv.view.ViewState, vw: u32, vh: u32, mut out: Vec<u8>) {
+    let n = vw.to_u64() * vh.to_u64() * 4u64
+    out.clear()
+    out.resize_u8(n, 0u8)
+    let px = vw.to_u64() * vh.to_u64()
+    let i: u64 = 0u64
+    while i < px {
+        out[i * 4u64 + 3u64] = 255u8
+        i += 1u64
+    }
+    if src.w == 0u32 || src.h == 0u32 || vw == 0u32 || vh == 0u32 { return }
+    let iw = src.w.to_f32()
+    let ih = src.h.to_f32()
+    let wf = vw.to_f32()
+    let hf = vh.to_f32()
+    let s = view.scale(iw, ih, wf, hf)
+    if !(s > 0.0) { return }
+    let (ox, oy) = view.image_origin(iw, ih, wf, hf)
+    let tw = clamp_u32(round_u32(iw * s), 1u32, 16384u32)
+    let th = clamp_u32(round_u32(ih * s), 1u32, 16384u32)
+    if tw < src.w || th < src.h {
+        let filtered = try { image.resample(src, tw, th, image.Filter.Lanczos)? } catch { _ => return }
+        siv.compose.blit(filtered, ox, oy, s, iw, ih, vw, vh, mut out)
+    } else {
+        siv.compose.blit(src, ox, oy, s, iw, ih, vw, vh, mut out)
+    }
+}
+
+/// Copies the sampled source pixels over the black buffer, compositing alpha over black.
+fn blit(src: image.Image, ox: f32, oy: f32, s: f32, iw: f32, ih: f32, vw: u32, vh: u32, mut out: Vec<u8>) {
+    let ratio_x = src.w.to_f32() / iw
+    let ratio_y = src.h.to_f32() / ih
+    let wf = vw.to_f32()
+    let hf = vh.to_f32()
+    let bx0 = siv.compose.ceil_u64(if ox > 0.0 { ox } else { 0.0 })
+    let by0 = siv.compose.ceil_u64(if oy > 0.0 { oy } else { 0.0 })
+    let right = if ox + iw * s < wf { ox + iw * s } else { wf }
+    let bottom = if oy + ih * s < hf { oy + ih * s } else { hf }
+    let bx1 = if right > 0.0 { right.to_u64() } else { 0u64 }
+    let by1 = if bottom > 0.0 { bottom.to_u64() } else { 0u64 }
+    let vw64 = vw.to_u64()
+    let sw = src.w.to_u64()
+    let dy: u64 = by0
+    while dy < by1 {
+        let fy = ((dy.to_f32() + 0.5 - oy) / s) * ratio_y
+        let sy = siv.compose.sample_index(fy, src.h)
+        let dx: u64 = bx0
+        while dx < bx1 {
+            let fx = ((dx.to_f32() + 0.5 - ox) / s) * ratio_x
+            let sx = siv.compose.sample_index(fx, src.w)
+            let si = (sy.to_u64() * sw + sx.to_u64()) * 4u64
+            let di = (dy * vw64 + dx) * 4u64
+            let a = src.pixels[si + 3u64].to_u32()
+            if a == 255u32 {
+                out[di] = src.pixels[si]
+                out[di + 1u64] = src.pixels[si + 1u64]
+                out[di + 2u64] = src.pixels[si + 2u64]
+            } else if a > 0u32 {
+                out[di] = ((src.pixels[si].to_u32() * a) / 255u32).to_u8()
+                out[di + 1u64] = ((src.pixels[si + 1u64].to_u32() * a) / 255u32).to_u8()
+                out[di + 2u64] = ((src.pixels[si + 2u64].to_u32() * a) / 255u32).to_u8()
+            }
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+}
+
+fn solid(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+        i += 1u64
+    }
+    image.Image { w: w, h: h, pixels: move px }
+}
+
+fn pixel_at(buf: Vec<u8>, vw: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let at = (y.to_u64() * vw.to_u64() + x.to_u64()) * 4u64
+    (buf[at], buf[at + 1u64], buf[at + 2u64], buf[at + 3u64])
+}
+
+test "original size draws the image centered with black letterbox" {
+    let img = solid(4u32, 2u32, 255u8, 0u8, 0u8, 255u8)
+    let view = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    let out: Vec<u8> = []
+    siv.compose.render(img, view, 4u32, 4u32, mut out)
+    assert out.len() == 64u64
+    assert pixel_at(out, 4u32, 1u32, 0u32) == (0u8, 0u8, 0u8, 255u8)
+    assert pixel_at(out, 4u32, 1u32, 1u32) == (255u8, 0u8, 0u8, 255u8)
+    assert pixel_at(out, 4u32, 3u32, 2u32) == (255u8, 0u8, 0u8, 255u8)
+    assert pixel_at(out, 4u32, 1u32, 3u32) == (0u8, 0u8, 0u8, 255u8)
+}
+
+test "oversized images shrink to fit and small ones stay at original size" {
+    let img = solid(8u32, 8u32, 0u8, 255u8, 0u8, 255u8)
+    let view = siv.view.ViewState.initial(siv.view.ScaleMode.Default)
+    let out: Vec<u8> = []
+    siv.compose.render(img, view, 4u32, 4u32, mut out)
+    assert pixel_at(out, 4u32, 0u32, 0u32) == (0u8, 255u8, 0u8, 255u8)
+    assert pixel_at(out, 4u32, 3u32, 3u32) == (0u8, 255u8, 0u8, 255u8)
+    let small = solid(2u32, 2u32, 0u8, 0u8, 255u8, 255u8)
+    let out2: Vec<u8> = []
+    siv.compose.render(small, view, 4u32, 4u32, mut out2)
+    assert pixel_at(out2, 4u32, 1u32, 1u32) == (0u8, 0u8, 255u8, 255u8)
+    assert pixel_at(out2, 4u32, 0u32, 0u32) == (0u8, 0u8, 0u8, 255u8)
+}
+
+test "fit mode enlarges small images to fill the viewport" {
+    let img = solid(2u32, 2u32, 10u8, 20u8, 30u8, 255u8)
+    let view = siv.view.ViewState.initial(siv.view.ScaleMode.Fit)
+    let out: Vec<u8> = []
+    siv.compose.render(img, view, 4u32, 4u32, mut out)
+    assert pixel_at(out, 4u32, 0u32, 0u32) == (10u8, 20u8, 30u8, 255u8)
+    assert pixel_at(out, 4u32, 3u32, 3u32) == (10u8, 20u8, 30u8, 255u8)
+}
+
+test "transparent pixels composite over black" {
+    let img = solid(2u32, 2u32, 255u8, 255u8, 255u8, 0u8)
+    let view = siv.view.ViewState.initial(siv.view.ScaleMode.Fit)
+    let out: Vec<u8> = []
+    siv.compose.render(img, view, 2u32, 2u32, mut out)
+    assert pixel_at(out, 2u32, 0u32, 0u32) == (0u8, 0u8, 0u8, 255u8)
+}
+
+test "zooming past native size upsamples the frame" {
+    let img = solid(2u32, 2u32, 200u8, 100u8, 50u8, 255u8)
+    let view = siv.view.ViewState.initial(siv.view.ScaleMode.Manual { zoom: 2.0 })
+    let out: Vec<u8> = []
+    siv.compose.render(img, view, 4u32, 4u32, mut out)
+    assert pixel_at(out, 4u32, 3u32, 3u32) == (200u8, 100u8, 50u8, 255u8)
+}

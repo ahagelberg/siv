@@ -1,0 +1,56 @@
+/// Small xorshift generator; a viewer only needs unpredictable "jump somewhere" picks.
+namespace siv.rand
+
+priv const FALLBACK_SEED: u64 = 0x2545_f491_4f6c_dd1d
+
+@derive(Copy, Show)
+pub struct Random {
+    state: u64 = 0x2545_f491_4f6c_dd1d
+}
+
+pub fn Random.seeded() -> Random {
+    let nanos = std.perf.now_ns()
+    let seed = nanos ^ 0x9e37_79b9_7f4a_7c15u64
+    siv.rand.Random { state: if seed == 0u64 { FALLBACK_SEED } else { seed } }
+}
+
+pub fn Random.next_below(mut r: Random, bound: u64) -> u64 {
+    if bound == 0u64 { return 0u64 }
+    r.state = r.state ^ (r.state << 13u64)
+    r.state = r.state ^ (r.state >> 7u64)
+    r.state = r.state ^ (r.state << 17u64)
+    r.state % bound
+}
+
+/// A random index in `0..bound` that is never `exclude`, when that is possible.
+pub fn Random.next_other(mut r: Random, bound: u64, exclude: u64) -> Option<u64> {
+    if bound == 0u64 { return .None }
+    if bound == 1u64 { return .Some(0u64) }
+    let index = r.next_below(bound - 1u64)
+    .Some(if index >= exclude { index + 1u64 } else { index })
+}
+
+test "indices stay in range" {
+    let r = siv.rand.Random { state: 12345u64 }
+    for bound in 1..=10u64 {
+        for _i in 0..100 {
+            assert r.next_below(bound) < bound
+        }
+    }
+}
+
+test "other index never repeats the excluded one" {
+    let r = siv.rand.Random { state: 99u64 }
+    for _i in 0..100 {
+        let pick = r.next_other(4u64, 2u64) ?? 99u64
+        assert pick < 4u64
+        assert pick != 2u64
+    }
+    assert (r.next_other(1u64, 0u64) ?? 9u64) == 0u64
+    assert r.next_other(0u64, 0u64).is_none()
+}
+
+test "zero bound is harmless" {
+    let r = siv.rand.Random { state: 7u64 }
+    assert r.next_below(0u64) == 0u64
+}

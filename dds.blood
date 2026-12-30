@@ -1,0 +1,295 @@
+/// DirectDraw Surface (.dds): uncompressed 32-bit masks, DXT1/DXT3/DXT5 blocks, DX10 header.
+namespace siv.dds
+
+fn le16(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) }
+
+fn le32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+fn rgb565(c: u32) -> (u8, u8, u8) {
+    let r5 = (c >> 11u32) & 31u32
+    let g6 = (c >> 5u32) & 63u32
+    let b5 = c & 31u32
+    (((r5 << 3u32) | (r5 >> 2u32)).to_u8(), ((g6 << 2u32) | (g6 >> 4u32)).to_u8(), ((b5 << 3u32) | (b5 >> 2u32)).to_u8())
+}
+
+fn put_px(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, r: u8, g: u8, b: u8) {
+    if x >= w || y >= h { return }
+    let at = (y * w + x) * 4u64
+    px[at] = r
+    px[at + 1u64] = g
+    px[at + 2u64] = b
+}
+
+fn set_alpha(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, a: u8) {
+    if x >= w || y >= h { return }
+    px[(y * w + x) * 4u64 + 3u64] = a
+}
+
+/// A 4x4 color block at `at`. `allow_punch` enables BC1's 3-color plus transparent mode.
+fn bc_color_block(bytes: [u8], at: u64, mut px: Vec<u8>, w: u64, h: u64, bx: u64, by: u64, allow_punch: bool) {
+    let c0 = siv.dds.le16(bytes, at)
+    let c1 = siv.dds.le16(bytes, at + 2u64)
+    let (r0, g0, b0) = siv.dds.rgb565(c0)
+    let (r1, g1, b1) = siv.dds.rgb565(c1)
+    let four = !allow_punch || c0 > c1
+    let r2 = if four { ((2u32 * r0.to_u32() + r1.to_u32()) / 3u32).to_u8() } else { ((r0.to_u32() + r1.to_u32()) / 2u32).to_u8() }
+    let g2 = if four { ((2u32 * g0.to_u32() + g1.to_u32()) / 3u32).to_u8() } else { ((g0.to_u32() + g1.to_u32()) / 2u32).to_u8() }
+    let b2 = if four { ((2u32 * b0.to_u32() + b1.to_u32()) / 3u32).to_u8() } else { ((b0.to_u32() + b1.to_u32()) / 2u32).to_u8() }
+    let r3 = if four { ((r0.to_u32() + 2u32 * r1.to_u32()) / 3u32).to_u8() } else { 0u8 }
+    let g3 = if four { ((g0.to_u32() + 2u32 * g1.to_u32()) / 3u32).to_u8() } else { 0u8 }
+    let b3 = if four { ((b0.to_u32() + 2u32 * b1.to_u32()) / 3u32).to_u8() } else { 0u8 }
+    let bits = siv.dds.le32(bytes, at + 4u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let ix = (bits >> (i * 2u64).to_u32()) & 3u32
+        let x = bx * 4u64 + (i % 4u64)
+        let y = by * 4u64 + (i / 4u64)
+        if ix == 0u32 {
+            siv.dds.put_px(mut px, w, h, x, y, r0, g0, b0)
+            if allow_punch { siv.dds.set_alpha(mut px, w, h, x, y, 255u8) }
+        } else if ix == 1u32 {
+            siv.dds.put_px(mut px, w, h, x, y, r1, g1, b1)
+            if allow_punch { siv.dds.set_alpha(mut px, w, h, x, y, 255u8) }
+        } else if ix == 2u32 {
+            siv.dds.put_px(mut px, w, h, x, y, r2, g2, b2)
+            if allow_punch { siv.dds.set_alpha(mut px, w, h, x, y, 255u8) }
+        } else {
+            siv.dds.put_px(mut px, w, h, x, y, r3, g3, b3)
+            if allow_punch { siv.dds.set_alpha(mut px, w, h, x, y, if four { 255u8 } else { 0u8 }) }
+        }
+        i += 1u64
+    }
+}
+
+/// BC3 interpolated alpha block at `at` (8 bytes).
+fn bc3_alpha_block(bytes: [u8], at: u64, mut px: Vec<u8>, w: u64, h: u64, bx: u64, by: u64) {
+    let a0 = bytes[at]
+    let a1 = bytes[at + 1u64]
+    let pal: [u8; 8] = [a0, a1, 0, 0, 0, 0, 0, 0]
+    if a0 > a1 {
+        let k = 1u64
+        while k < 7u64 {
+            let v = ((7u64 - k) * a0.to_u64() + k * a1.to_u64()) / 7u64
+            pal[k + 1u64] = v.to_u8()
+            k += 1u64
+        }
+    } else {
+        let k = 1u64
+        while k < 5u64 {
+            let v = ((5u64 - k) * a0.to_u64() + k * a1.to_u64()) / 5u64
+            pal[k + 1u64] = v.to_u8()
+            k += 1u64
+        }
+        pal[6u64] = 0u8
+        pal[7u64] = 255u8
+    }
+    let lo = siv.dds.le32(bytes, at + 2u64).to_u64()
+    let hi = siv.dds.le16(bytes, at + 6u64).to_u64()
+    let bits = lo | (hi << 32u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let ix = (bits >> (i * 3u64)) & 7u64
+        let x = bx * 4u64 + (i % 4u64)
+        let y = by * 4u64 + (i / 4u64)
+        siv.dds.set_alpha(mut px, w, h, x, y, pal[ix])
+        i += 1u64
+    }
+}
+
+fn blocks(bytes: [u8], start: u64, mut px: Vec<u8>, w: u64, h: u64, mode: u32) {
+    // mode 1 = BC1 (DXT1), 3 = BC2 (DXT3), 5 = BC3 (DXT5)
+    let bw = (w + 3u64) / 4u64
+    let bh = (h + 3u64) / 4u64
+    let stride = if mode == 1u32 { 8u64 } else { 16u64 }
+    let by: u64 = 0u64
+    while by < bh {
+        let bx: u64 = 0u64
+        while bx < bw {
+            let at = start + (by * bw + bx) * stride
+            if at + stride <= bytes.len() {
+                if mode == 1u32 {
+                    siv.dds.bc_color_block(bytes, at, mut px, w, h, bx, by, true)
+                } else if mode == 3u32 {
+                    let abits = siv.dds.le32(bytes, at).to_u64() | (siv.dds.le32(bytes, at + 4u64).to_u64() << 32u64)
+                    let i: u64 = 0u64
+                    while i < 16u64 {
+                        let nib = ((abits >> (i * 4u64)) & 15u64).to_u8() * 17u8
+                        siv.dds.set_alpha(mut px, w, h, bx * 4u64 + (i % 4u64), by * 4u64 + (i / 4u64), nib)
+                        i += 1u64
+                    }
+                    siv.dds.bc_color_block(bytes, at + 8u64, mut px, w, h, bx, by, false)
+                } else {
+                    siv.dds.bc_color_block(bytes, at + 8u64, mut px, w, h, bx, by, false)
+                    siv.dds.bc3_alpha_block(bytes, at, mut px, w, h, bx, by)
+                }
+            }
+            bx += 1u64
+        }
+        by += 1u64
+    }
+}
+
+fn mask_shift(mask: u32) -> u32 {
+    if mask == 0u32 { return 0u32 }
+    let s = 0u32
+    while s < 32u32 {
+        if ((mask >> s) & 1u32) == 1u32 { return s }
+        s += 1u32
+    }
+    0u32
+}
+
+fn mask_bits(mask: u32) -> u32 {
+    let n = 0u32
+    let i = 0u32
+    while i < 32u32 {
+        if ((mask >> i) & 1u32) == 1u32 { n += 1u32 }
+        i += 1u32
+    }
+    n
+}
+
+fn mask_value(pixel: u32, mask: u32, fallback: u8) -> u8 {
+    if mask == 0u32 { return fallback }
+    let shift = siv.dds.mask_shift(mask)
+    let bits = siv.dds.mask_bits(mask)
+    if bits == 0u32 { return fallback }
+    let raw = (pixel & mask) >> shift
+    if bits == 8u32 { return raw.to_u8() }
+    let max = (1u32 << bits) - 1u32
+    ((raw * 255u32) / max).to_u8()
+}
+
+fn decode_32(data: [u8], start: u64, mut px: Vec<u8>, w: u64, h: u64, rmask: u32, gmask: u32, bmask: u32, amask: u32, bgra_order: bool) {
+    let i: u64 = 0u64
+    while i < w * h {
+        let at = start + i * 4u64
+        if at + 4u64 > data.len() { break }
+        let word = siv.dds.le32(data, at)
+        let p = if bgra_order {
+            let b = word & 0xFFu32
+            let g = (word >> 8u32) & 0xFFu32
+            let r = (word >> 16u32) & 0xFFu32
+            let a = if amask == 0u32 { 255u32 } else { (word >> 24u32) & 0xFFu32 }
+            (r << 16u32) | (g << 8u32) | b | (a << 24u32)
+        } else { word }
+        px[i * 4u64] = siv.dds.mask_value(p, rmask, 0u8)
+        px[i * 4u64 + 1u64] = siv.dds.mask_value(p, gmask, 0u8)
+        px[i * 4u64 + 2u64] = siv.dds.mask_value(p, bmask, 0u8)
+        px[i * 4u64 + 3u64] = siv.dds.mask_value(p, amask, 255u8)
+        i += 1u64
+    }
+}
+
+/// Decodes a DDS file to RGBA8 pixels (first surface, no mip levels).
+pub fn decode_dds(bytes: [u8]) -> image.Image fails { siv.decode.Failure } {
+    let n = bytes.len()
+    if n < 128u64 { fail .Failed { message: "the DDS file is too short" } }
+    if bytes[0u64] != 0x44u8 || bytes[1u64] != 0x44u8 || bytes[2u64] != 0x53u8 || bytes[3u64] != 0x20u8 { fail .Failed { message: "not a DDS file" } }
+    let height = siv.dds.le32(bytes, 12u64)
+    let width = siv.dds.le32(bytes, 16u64)
+    if width == 0u32 || height == 0u32 || width > 16384u32 || height > 16384u32 { fail .Failed { message: "the DDS image has an unsupported size" } }
+    let pixel_flags = siv.dds.le32(bytes, 80u64)
+    let fourcc = siv.dds.le32(bytes, 84u64)
+    let bits = siv.dds.le32(bytes, 88u64)
+    let rmask = siv.dds.le32(bytes, 92u64)
+    let gmask = siv.dds.le32(bytes, 96u64)
+    let bmask = siv.dds.le32(bytes, 100u64)
+    let amask = siv.dds.le32(bytes, 104u64)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let px: Vec<u8> = Vec.filled(w * h * 4u64, 0u8)
+    // FourCC tags (little-endian ASCII): DXT1 DXT3 DXT5 DX10 ATI1 ATI2 BC5U
+    let dxt1 = 0x31545844u32
+    let dxt3 = 0x33545844u32
+    let dxt5 = 0x35545844u32
+    let dx10 = 0x30315844u32
+    if fourcc == dxt1 {
+        siv.dds.blocks(bytes, 128u64, mut px, w, h, 1u32)
+    } else if fourcc == dxt3 {
+        siv.dds.blocks(bytes, 128u64, mut px, w, h, 3u32)
+    } else if fourcc == dxt5 {
+        siv.dds.blocks(bytes, 128u64, mut px, w, h, 5u32)
+    } else if fourcc == dx10 {
+        if n < 148u64 { fail .Failed { message: "the DDS DX10 header is truncated" } }
+        let dxgi = siv.dds.le32(bytes, 128u64)
+        let payload = 148u64
+        if dxgi == 28u32 || dxgi == 29u32 {
+            siv.dds.decode_32(bytes, payload, mut px, w, h, 0x000000FFu32, 0x0000FF00u32, 0x00FF0000u32, 0xFF000000u32, false)
+        } else if dxgi == 87u32 || dxgi == 91u32 {
+            siv.dds.decode_32(bytes, payload, mut px, w, h, 0x00FF0000u32, 0x0000FF00u32, 0x000000FFu32, 0xFF000000u32, true)
+        } else if dxgi == 71u32 || dxgi == 72u32 {
+            siv.dds.blocks(bytes, payload, mut px, w, h, 1u32)
+        } else if dxgi == 77u32 || dxgi == 78u32 {
+            siv.dds.blocks(bytes, payload, mut px, w, h, 5u32)
+        } else if dxgi == 61u32 || dxgi == 62u32 || dxgi == 63u32 {
+            // R8_UNORM, R8G8_UNORM, and similar: unsupported
+            fail .Failed { message: "this DXGI format is not supported" }
+        } else {
+            fail .Failed { message: "this DXGI format is not supported" }
+        }
+    } else if bits == 32u32 && (pixel_flags & 0x40u32) != 0u32 {
+        let bgra = rmask == 0x00FF0000u32
+        siv.dds.decode_32(bytes, 128u64, mut px, w, h, rmask, gmask, bmask, amask, bgra)
+    } else {
+        fail .Failed { message: "this DDS pixel format is not supported" }
+    }
+    image.Image { w: width, h: height, pixels: move px }
+}
+
+fn header(w: u32, h: u32, fourcc: [u8; 4], bits: u32, rmask: u32, gmask: u32, bmask: u32, amask: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128u64, 0u8)
+    out[0u64] = 0x44u8; out[1u64] = 0x44u8; out[2u64] = 0x53u8; out[3u64] = 0x20u8
+    // dwSize 124, dwFlags (caps|height|width|pixelformat|linearsize)
+    out[4u64] = 124u8
+    out[8u64] = 0x0Fu8; out[9u64] = 0x10u8; out[10u64] = 0u8; out[11u64] = 0u8
+    out[12u64] = (h & 0xFFu32).to_u8(); out[13u64] = ((h >> 8u32) & 0xFFu32).to_u8(); out[14u64] = ((h >> 16u32) & 0xFFu32).to_u8(); out[15u64] = ((h >> 24u32) & 0xFFu32).to_u8()
+    out[16u64] = (w & 0xFFu32).to_u8(); out[17u64] = ((w >> 8u32) & 0xFFu32).to_u8(); out[18u64] = ((w >> 16u32) & 0xFFu32).to_u8(); out[19u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+    // ddspf: size 32
+    out[76u64] = 32u8
+    out[80u64] = 0x41u8  // DDPF_FOURCC | DDPF_ALPHAPIXELS? use 0x41 for fourCC + alphapixels
+    out[84u64] = fourcc[0u64]; out[85u64] = fourcc[1u64]; out[86u64] = fourcc[2u64]; out[87u64] = fourcc[3u64]
+    out[88u64] = (bits & 0xFFu32).to_u8()
+    out[92u64] = (rmask & 0xFFu32).to_u8(); out[93u64] = ((rmask >> 8u32) & 0xFFu32).to_u8(); out[94u64] = ((rmask >> 16u32) & 0xFFu32).to_u8(); out[95u64] = ((rmask >> 24u32) & 0xFFu32).to_u8()
+    out[96u64] = (gmask & 0xFFu32).to_u8(); out[97u64] = ((gmask >> 8u32) & 0xFFu32).to_u8(); out[98u64] = ((gmask >> 16u32) & 0xFFu32).to_u8(); out[99u64] = ((gmask >> 24u32) & 0xFFu32).to_u8()
+    out[100u64] = (bmask & 0xFFu32).to_u8(); out[101u64] = ((bmask >> 8u32) & 0xFFu32).to_u8(); out[102u64] = ((bmask >> 16u32) & 0xFFu32).to_u8(); out[103u64] = ((bmask >> 24u32) & 0xFFu32).to_u8()
+    out[104u64] = (amask & 0xFFu32).to_u8(); out[105u64] = ((amask >> 8u32) & 0xFFu32).to_u8(); out[106u64] = ((amask >> 16u32) & 0xFFu32).to_u8(); out[107u64] = ((amask >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+test "uncompressed bgra dds decodes" {
+    let file = siv.dds.header(2u32, 1u32, [0u8, 0u8, 0u8, 0u8], 32u32, 0x00FF0000u32, 0x0000FF00u32, 0x000000FFu32, 0xFF000000u32)
+    // pixel 0: B=5 G=6 R=7 A=8; pixel 1: white opaque
+    file.push(5u8); file.push(6u8); file.push(7u8); file.push(8u8)
+    file.push(255u8); file.push(255u8); file.push(255u8); file.push(255u8)
+    let img = siv.dds.decode_dds(file) catch { _ => image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } }
+    assert img.w == 2u32 && img.h == 1u32
+    assert img.pixels[0u64] == 7u8 && img.pixels[1u64] == 6u8 && img.pixels[2u64] == 5u8 && img.pixels[3u64] == 8u8
+    assert img.pixels[4u64] == 255u8 && img.pixels[7u64] == 255u8
+}
+
+test "dxt1 block decodes with two endpoints" {
+    let file = siv.dds.header(4u32, 4u32, [0x44u8, 0x58u8, 0x54u8, 0x31u8], 0u32, 0u32, 0u32, 0u32, 0u32)
+    // c0 = 0xF800 (red), c1 = 0x001F (blue), all indices 0
+    file.push(0x00u8); file.push(0xF8u8); file.push(0x1Fu8); file.push(0x00u8)
+    file.push(0u8); file.push(0u8); file.push(0u8); file.push(0u8)
+    let img = siv.dds.decode_dds(file) catch { _ => image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } }
+    assert img.w == 4u32 && img.h == 4u32
+    let last = (3u64 * 4u64 + 3u64) * 4u64
+    assert img.pixels[0u64] == 255u8 && img.pixels[1u64] == 0u8 && img.pixels[2u64] == 0u8 && img.pixels[3u64] == 255u8
+    assert img.pixels[last] == 255u8 && img.pixels[last + 1u64] == 0u8
+}
+
+test "dxt5 block decodes colour and interpolated alpha" {
+    let file = siv.dds.header(4u32, 4u32, [0x44u8, 0x58u8, 0x54u8, 0x35u8], 0u32, 0u32, 0u32, 0u32, 0u32)
+    // alpha endpoints 255, 0 with all indices 0 -> alpha 255
+    file.push(255u8); file.push(0u8)
+    file.push(0u8); file.push(0u8); file.push(0u8); file.push(0u8); file.push(0u8); file.push(0u8)
+    // colour block: c0 = c1 = 0xFFFF (white), indices 0
+    file.push(0xFFu8); file.push(0xFFu8); file.push(0xFFu8); file.push(0xFFu8)
+    file.push(0u8); file.push(0u8); file.push(0u8); file.push(0u8)
+    let img = siv.dds.decode_dds(file) catch { _ => image.Image { w: 0u32, h: 0u32, pixels: Vec.new() } }
+    assert img.pixels[0u64] == 255u8 && img.pixels[1u64] == 255u8 && img.pixels[2u64] == 255u8 && img.pixels[3u64] == 255u8
+}

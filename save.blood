@@ -1,0 +1,86 @@
+/// Writing the current image, rotation included, at its native resolution.
+namespace siv.save
+
+const JPEG_QUALITY: u32 = 90
+
+fn failure_text(e: siv.decode.Failure) -> str {
+    match e {
+        .Failed { message } => message.clone()
+    }
+}
+
+/// Decodes the source at native resolution, applies `rotation` and writes it out in the
+/// format named by the target's extension. Returns None on success, else an error message.
+pub fn save_as(source: str, page: u64, rotation: siv.rotate.Rotation, target: str) -> Option<str> needs { std.sys.Fs, siv.jxl.LibJxl, siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.sys.Env, std.mem.Arena } {
+    let decoded: siv.decode.Decoded = try { siv.decode.decode_file(source, page)? } catch { e => return .Some(failure_text(e)) }
+    decoded.rotate(rotation)
+    let img = match decoded.frames.get_cloned(0u64) {
+        .Some(i) => i
+        .None => return .Some("the source holds no frames")
+    }
+    let ext = std.text.ascii_lower_str(std.path.extension(target) ?? "")
+    let encoded: Vec<u8> = match ext {
+        "png" => try { image.png_encode(img)? } catch { _ => return .Some("could not encode PNG") }
+        "jpg" | "jpeg" | "jpe" | "jfif" => try { image.jpeg_encode(img, JPEG_QUALITY)? } catch { _ => return .Some("could not encode JPEG") }
+        "bmp" => try { image.bmp_encode(img)? } catch { _ => return .Some("could not encode BMP") }
+        "gif" => try { image.gif_encode(img)? } catch { _ => return .Some("could not encode GIF") }
+        "webp" => try { image.webp_encode(img)? } catch { _ => return .Some("could not encode WebP") }
+        "qoi" => try { image.qoi_encode(img)? } catch { _ => return .Some("could not encode QOI") }
+        "tga" => try { image.tga_encode(img)? } catch { _ => return .Some("could not encode TGA") }
+        "tif" | "tiff" => try { image.tiff_encode(img)? } catch { _ => return .Some("could not encode TIFF") }
+        "ppm" | "pnm" => try { image.ppm_encode(img)? } catch { _ => return .Some("could not encode PPM") }
+        _ => return .Some("the target extension is not a supported image format")
+    }
+    let ok = try { std.sys.Fs.write(target, encoded)?; true } catch { _ => false }
+    if !ok { return .Some("could not write the file") }
+    .None
+}
+
+test "saving writes a readable copy and applies rotation" {
+    provide { siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.mem.Arena } {
+        provide { siv.jxl.LibJxl } {
+            provide { std.sys.Host } {
+        let dir_path = scratch_dir("copy")
+        let source = std.path.join(dir_path, "source.png")
+        let px: Vec<u8> = Vec.filled(5u64 * 3u64 * 4u64, 128u8)
+        let src_bytes = image.png_encode(image.Image { w: 5u32, h: 3u32, pixels: move px }) catch { _ => Vec.new() }
+        let wrote = try { std.sys.Fs.write(source, src_bytes)?; true } catch { _ => false }
+        assert wrote
+        let jpeg = std.path.join(dir_path, "copy.jpg")
+        let failure = siv.save.save_as(source, 0u64, siv.rotate.Rotation.None, jpeg)
+        assert failure.is_none()
+        let saved = siv.decode.decode_file(jpeg, 0u64) catch { _ => siv.decode.Decoded {} }
+        assert saved.native_w == 5u32
+        assert saved.native_h == 3u32
+        let rotated = std.path.join(dir_path, "copy-rotated.png")
+        assert siv.save.save_as(source, 0u64, siv.rotate.Rotation.Right90, rotated).is_none()
+        let turned = siv.decode.decode_file(rotated, 0u64) catch { _ => siv.decode.Decoded {} }
+        assert turned.native_w == 3u32
+        assert turned.native_h == 5u32
+            }
+        }
+    }
+}
+
+test "an unknown target extension is refused with a message" {
+    provide { siv.pdfrender.Poppler, siv.pdfrender.Cairo, std.mem.Arena } {
+        provide { siv.jxl.LibJxl } {
+            provide { std.sys.Host } {
+        let dir_path = scratch_dir("bad")
+        let source = std.path.join(dir_path, "source.png")
+        let px: Vec<u8> = Vec.filled(2u64 * 2u64 * 4u64, 128u8)
+        let src_bytes = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: move px }) catch { _ => Vec.new() }
+        let _ = try { std.sys.Fs.write(source, src_bytes)?; true } catch { _ => false }
+        let target = std.path.join(dir_path, "out.xyz")
+        let failure = siv.save.save_as(source, 0u64, siv.rotate.Rotation.None, target)
+        assert failure.is_some()
+            }
+        }
+    }
+}
+
+priv fn scratch_dir(label: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join("/tmp", "siv-save-${label}-${std.perf.now_ns()}")
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+    dir
+}

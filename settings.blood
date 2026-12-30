@@ -1,0 +1,120 @@
+/// Persistent options: `~/.config/simple-image-viewer/settings.json` (same keys as the Rust app).
+namespace siv.settings
+
+/// A remembered window position in monitor points.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Point2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct WindowSettings {
+    pub start_position: str = "upper-left"
+    pub last_position: Option<siv.settings.Point2> = Option<siv.settings.Point2>.None
+    /// Resize the window to the image when a new image is shown.
+    pub size_to_image: bool = true
+}
+
+@derive(std.Json)
+pub struct ViewingSettings {
+    /// "original-size" or "fit-to-window".
+    pub scale_mode: str = "original-size"
+}
+
+@derive(std.Json)
+pub struct BrowsingSettings {
+    /// Continue at the first image after the last one, and back again.
+    pub wrap: bool = true
+    /// Include images from subfolders of the folder being viewed.
+    pub recursive: bool = false
+}
+
+@derive(std.Json)
+pub struct Settings {
+    pub window: siv.settings.WindowSettings = siv.settings.WindowSettings {}
+    pub viewing: siv.settings.ViewingSettings = siv.settings.ViewingSettings {}
+    pub browsing: siv.settings.BrowsingSettings = siv.settings.BrowsingSettings {}
+}
+
+pub fn Settings.defaults() -> siv.settings.Settings {
+    siv.settings.Settings {
+        window: siv.settings.WindowSettings { start_position: "upper-left", last_position: Option<siv.settings.Point2>.None, size_to_image: true },
+        viewing: siv.settings.ViewingSettings { scale_mode: "original-size" },
+        browsing: siv.settings.BrowsingSettings { wrap: true, recursive: false },
+    }
+}
+
+pub fn Settings.initial_mode(s: siv.settings.Settings) -> siv.view.ScaleMode {
+    if s.viewing.scale_mode == "fit-to-window" { siv.view.ScaleMode.Fit } else { siv.view.ScaleMode.Default }
+}
+
+pub fn config_path() -> Option<str> needs { std.sys.Env } {
+    let tail = "simple-image-viewer/settings.json"
+    let appdata = std.sys.Env.var("APPDATA")
+    if appdata is .Some(base) { return .Some(std.path.join(base, tail)) }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    if xdg is .Some(base) { return .Some(std.path.join(base, tail)) }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(base) {
+        return .Some(std.path.join(std.path.join(base, ".config"), tail))
+    }
+    .None
+}
+
+pub fn Settings.load() -> siv.settings.Settings needs { std.sys.Env, std.sys.Fs } {
+    let path = siv.settings.config_path()
+    let p = match path {
+        .Some(v) => v
+        .None => return siv.settings.Settings.defaults()
+    }
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+    match text {
+        .Some(t) => std.json.decode<siv.settings.Settings>(t) ?? siv.settings.Settings.defaults()
+        .None => siv.settings.Settings.defaults()
+    }
+}
+
+pub fn Settings.save(s: siv.settings.Settings) needs { std.sys.Env, std.sys.Fs } {
+    let path = siv.settings.config_path()
+    let p = match path {
+        .Some(v) => v
+        .None => return
+    }
+    let dir = std.path.parent(p) ?? ""
+    if dir.len() > 0u64 {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+    }
+    let json = std.json.encode(s)
+    let _ = try { std.sys.write_text(p, json)?; true } catch { _ => false }
+}
+
+test "settings round trip through json" {
+    let s = siv.settings.Settings.defaults()
+    s.window.start_position = "remembered"
+    s.window.last_position = .Some(siv.settings.Point2 { x: 12.0, y: 34.0 })
+    s.window.size_to_image = false
+    s.viewing.scale_mode = "fit-to-window"
+    s.browsing.wrap = false
+    s.browsing.recursive = true
+    let json = std.json.encode(s)
+    let back: siv.settings.Settings = std.json.decode<siv.settings.Settings>(json) ?? siv.settings.Settings.defaults()
+    assert back.window.start_position == "remembered"
+    assert back.window.size_to_image == false
+    assert back.viewing.scale_mode == "fit-to-window"
+    assert back.browsing.wrap == false
+    assert back.browsing.recursive == true
+    let pos = back.window.last_position ?? siv.settings.Point2 { x: 0.0, y: 0.0 }
+    assert pos.x == 12.0
+    assert pos.y == 34.0
+}
+
+test "unknown fields and missing fields still decode" {
+    let empty = std.json.decode<siv.settings.Settings>("{}") ?? siv.settings.Settings.defaults()
+    assert empty.window.start_position == "upper-left"
+    assert empty.browsing.wrap == true
+    assert empty.browsing.recursive == false
+    let partial = std.json.decode<siv.settings.Settings>("{\"browsing\":{\"recursive\":true}}") ?? siv.settings.Settings.defaults()
+    assert partial.browsing.recursive == true
+    assert partial.browsing.wrap == true
+}

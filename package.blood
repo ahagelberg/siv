@@ -1,0 +1,14 @@
+Package {
+    name: "siv"
+    version: "0.1.0"
+    entry: "siv.main"
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
+    ffi: .Some { value: Ffi {
+        symbols: ["poppler_*", "g_object_unref", "cairo_*", "Jxl*", "unsetenv", "siv_xdnd_*"]
+        linux: Link {
+            c_sources: ["vendor/xdnd.c"]
+            libs: ["jxl", "poppler_glib", "cairo", "gobject-2.0", "X11"]
+            ld_flags: ["-Lvendor/lib"]
+        }
+    } }
+}

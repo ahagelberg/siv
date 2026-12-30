@@ -1,0 +1,112 @@
+/// Camera RAW containers only carry an embedded preview; find the largest JPEG or PNG in them.
+namespace siv.raw
+
+fn be32(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24u64) | (bytes[at + 1u64].to_u64() << 16u64) | (bytes[at + 2u64].to_u64() << 8u64) | bytes[at + 3u64].to_u64()
+}
+
+/// Walks JPEG marker segments from an SOI at `start`; the length up to and including EOI, or 0.
+pub fn jpeg_extent(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    if start + 4u64 > n { return 0u64 }
+    if bytes[start] != 0xFFu8 || bytes[start + 1u64] != 0xD8u8 { return 0u64 }
+    let at = start + 2u64
+    while at + 2u64 <= n {
+        if bytes[at] != 0xFFu8 { return 0u64 }
+        let marker = bytes[at + 1u64]
+        if marker == 0xFFu8 { at += 1u64; continue }
+        if marker == 0xD9u8 { return at + 2u64 - start }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { at += 2u64; continue }
+        if at + 4u64 > n { return 0u64 }
+        let len = (bytes[at + 2u64].to_u64() << 8u64) | bytes[at + 3u64].to_u64()
+        if len < 2u64 { return 0u64 }
+        if marker == 0xDAu8 {
+            let k = at + 2u64 + len
+            while k + 1u64 < n {
+                if bytes[k] == 0xFFu8 && bytes[k + 1u64] == 0xD9u8 { return k + 2u64 - start }
+                k += 1u64
+            }
+            return 0u64
+        }
+        at += 2u64 + len
+    }
+    0u64
+}
+
+/// Walks PNG chunks from a signature at `start`; the length up to and including IEND, or 0.
+pub fn png_extent(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    if start + 8u64 > n { return 0u64 }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..8u64 { if bytes[start + i] != sig[i] { return 0u64 } }
+    let at = start + 8u64
+    while at + 12u64 <= n {
+        let len = siv.raw.be32(bytes, at)
+        let end = at + 12u64 + len
+        if end > n { return 0u64 }
+        if bytes[at + 4u64] == 0x49u8 && bytes[at + 5u64] == 0x45u8 && bytes[at + 6u64] == 0x4Eu8 && bytes[at + 7u64] == 0x44u8 {
+            return end - start
+        }
+        at = end
+    }
+    0u64
+}
+
+/// The largest embedded JPEG or PNG stream in `bytes` as `(start, length)`.
+pub fn embedded_preview(bytes: [u8]) -> Option<(u64, u64)> {
+    let n = bytes.len()
+    let best_len = 0u64
+    let best_start = 0u64
+    let i = 0u64
+    while i + 4u64 < n {
+        let b = bytes[i]
+        if b == 0xFFu8 && bytes[i + 1u64] == 0xD8u8 && bytes[i + 2u64] == 0xFFu8 {
+            let len = siv.raw.jpeg_extent(bytes, i)
+            if len > best_len { best_len = len; best_start = i }
+            if len > 0u64 { i += len } else { i += 3u64 }
+            continue
+        }
+        if b == 0x89u8 && bytes[i + 1u64] == 0x50u8 && bytes[i + 2u64] == 0x4Eu8 && bytes[i + 3u64] == 0x47u8 {
+            let len = siv.raw.png_extent(bytes, i)
+            if len > best_len { best_len = len; best_start = i }
+            if len > 0u64 { i += len } else { i += 4u64 }
+            continue
+        }
+        i += 1u64
+    }
+    if best_len == 0u64 { return .None }
+    .Some((best_start, best_len))
+}
+
+test "jpeg extent skips segments and ends at the scan EOI" {
+    let j: Vec<u8> = []
+    j.push(0xFFu8); j.push(0xD8u8)
+    // APP1 whose payload contains a nested SOI and EOI (a thumbnail)
+    j.push(0xFFu8); j.push(0xE1u8); j.push(0x00u8); j.push(0x08u8)
+    j.push(0xFFu8); j.push(0xD8u8); j.push(0xFFu8); j.push(0xD9u8); j.push(0x00u8); j.push(0x00u8)
+    // SOS with length 2 then a scan containing an EOI
+    j.push(0xFFu8); j.push(0xDAu8); j.push(0x00u8); j.push(0x02u8)
+    j.push(0x11u8); j.push(0x22u8)
+    j.push(0xFFu8); j.push(0xD9u8)
+    let ext = siv.raw.jpeg_extent(j, 0u64)
+    assert ext == j.len()
+}
+
+test "embedded preview picks the larger jpeg" {
+    let f: Vec<u8> = []
+    // small jpeg: SOI SOS(2) data EOI
+    f.push(0xFFu8); f.push(0xD8u8); f.push(0xFFu8); f.push(0xDAu8); f.push(0x00u8); f.push(0x02u8); f.push(0xABu8); f.push(0xFFu8); f.push(0xD9u8)
+    f.push(0u8); f.push(0u8)
+    // big jpeg with an APP0 segment
+    let big_at = f.len()
+    f.push(0xFFu8); f.push(0xD8u8)
+    f.push(0xFFu8); f.push(0xE0u8); f.push(0x00u8); f.push(0x06u8); f.push(1u8); f.push(2u8); f.push(3u8); f.push(4u8)
+    f.push(0xFFu8); f.push(0xDAu8); f.push(0x00u8); f.push(0x02u8); f.push(0x01u8); f.push(0x02u8); f.push(0x03u8); f.push(0xFFu8); f.push(0xD9u8)
+    match siv.raw.embedded_preview(f) {
+        .Some((start, len)) => {
+            assert start == big_at
+            assert len == f.len() - big_at
+        }
+        .None => assert false
+    }
+}

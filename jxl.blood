@@ -1,0 +1,83 @@
+/// JPEG XL decoding through libjxl's decoder API (vendor/lib/libjxl.so -> system libjxl.so.0.11).
+namespace siv.jxl
+
+@repr(C) @derive(Copy)
+pub struct PixelFormat {
+    num_channels: u32
+    data_type: u32
+    endianness: u32
+    align: u64
+}
+
+pub extern service LibJxl {
+    fn decoder_create(memory_manager: u64) -> u64 = "JxlDecoderCreate"
+    fn decoder_destroy(dec: u64) = "JxlDecoderDestroy"
+    fn decoder_subscribe_events(dec: u64, events: i32) -> i32 = "JxlDecoderSubscribeEvents"
+    fn decoder_set_input(dec: u64, @ptr data: [u8], size: u64) = "JxlDecoderSetInput"
+    fn decoder_close_input(dec: u64) = "JxlDecoderCloseInput"
+    fn decoder_process_input(dec: u64) -> i32 = "JxlDecoderProcessInput"
+    fn decoder_get_basic_info(dec: u64, @ptr mut info: [u8]) -> i32 = "JxlDecoderGetBasicInfo"
+    fn decoder_image_out_buffer_size(dec: u64, fmt: PixelFormat, mut size: u64) -> i32 = "JxlDecoderImageOutBufferSize"
+    fn decoder_set_image_out_buffer(dec: u64, fmt: PixelFormat, @ptr mut buffer: [u8], size: u64) -> i32 = "JxlDecoderSetImageOutBuffer"
+}
+
+fn le32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+const EVENT_BASIC_INFO: i32 = 0x40
+const EVENT_COLOR_ENCODING: i32 = 0x100
+const EVENT_FRAME: i32 = 0x400
+const EVENT_FULL_IMAGE: i32 = 0x1000
+const NEED_IMAGE_OUT_BUFFER: i32 = 5
+const SUCCESS: i32 = 0
+
+/// Decodes a JPEG XL codestream or container into straight RGBA8 pixels.
+pub fn decode_jxl(bytes: [u8]) -> image.Image needs { siv.jxl.LibJxl } fails { siv.decode.Failure } {
+    if bytes.len() < 2u64 { fail .Failed { message: "not a JPEG XL file" } }
+    let dec = siv.jxl.LibJxl.decoder_create(0u64)
+    if dec == 0u64 { fail .Failed { message: "the JPEG XL decoder could not start" } }
+    defer siv.jxl.LibJxl.decoder_destroy(dec)
+    if siv.jxl.LibJxl.decoder_subscribe_events(dec, EVENT_BASIC_INFO | EVENT_FULL_IMAGE) != SUCCESS {
+        fail .Failed { message: "JPEG XL event subscription failed" }
+    }
+    siv.jxl.LibJxl.decoder_set_input(dec, bytes, bytes.len())
+    siv.jxl.LibJxl.decoder_close_input(dec)
+    let w = 0u32
+    let h = 0u32
+    let pixels: Vec<u8> = []
+    let have_pixels = false
+    let fmt = siv.jxl.PixelFormat { num_channels: 4u32, data_type: 2u32, endianness: 0u32, align: 0u64 }
+    let guard = 0u64
+    loop {
+        guard += 1u64
+        if guard > 200000u64 { fail .Failed { message: "the JPEG XL decoder stalled" } }
+        let st = siv.jxl.LibJxl.decoder_process_input(dec)
+        if st == EVENT_BASIC_INFO {
+            let info: Vec<u8> = Vec.filled(256u64, 0u8)
+            if siv.jxl.LibJxl.decoder_get_basic_info(dec, mut info) != SUCCESS { fail .Failed { message: "JPEG XL basic info failed" } }
+            w = siv.jxl.le32(info, 4u64)
+            h = siv.jxl.le32(info, 8u64)
+            if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 { fail .Failed { message: "the JPEG XL image has an unsupported size" } }
+            if w.to_u64() * h.to_u64() > 100000000u64 { fail .Failed { message: "the JPEG XL image is too large" } }
+        } else if st == NEED_IMAGE_OUT_BUFFER {
+            let size = 0u64
+            if siv.jxl.LibJxl.decoder_image_out_buffer_size(dec, fmt, mut size) != SUCCESS { fail .Failed { message: "JPEG XL buffer sizing failed" } }
+            if w == 0u32 || size != w.to_u64() * h.to_u64() * 4u64 { fail .Failed { message: "unexpected JPEG XL buffer size" } }
+            pixels.clear()
+            pixels.resize_u8(size, 0u8)
+            if siv.jxl.LibJxl.decoder_set_image_out_buffer(dec, fmt, mut pixels, size) != SUCCESS { fail .Failed { message: "JPEG XL output buffer refused" } }
+            have_pixels = true
+        } else if st == EVENT_FULL_IMAGE {
+            break
+        } else if st == SUCCESS {
+            break
+        } else if st == EVENT_COLOR_ENCODING || st == EVENT_FRAME {
+            // informative events, keep going
+        } else {
+            fail .Failed { message: "JPEG XL decoding failed (status ${st})" }
+        }
+    }
+    if !have_pixels { fail .Failed { message: "the JPEG XL image produced no pixels" } }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

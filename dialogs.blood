@@ -1,0 +1,64 @@
+/// Native file pickers on Linux through `kdialog` (KDE) or `zenity`, whichever answers.
+namespace siv.dialogs
+
+pub const IMAGE_FILTER: str = "Images and documents (*.png *.jpg *.jpeg *.jpe *.jfif *.gif *.webp *.bmp *.tif *.tiff *.tga *.qoi *.pnm *.ppm *.pgm *.pbm *.jxl *.pdf *.cbz *.cbr *.cb7)"
+
+fn capture(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let out: Option<std.sys.Output> = try { .Some(std.sys.Process.run(cmd)?) } catch { _ => .None }
+    match out {
+        .Some(o) => {
+            let ok = match o.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+            if !ok { return .None }
+            let text = o.stdout.trim()
+            if text.len() == 0u64 { return .None }
+            .Some(text.clone())
+        }
+        .None => .None
+    }
+}
+
+/// Asks the desktop for a file to open, starting in `start_dir`.
+pub fn pick_open(start_dir: str) -> Option<str> needs { std.sys.Process } {
+    let dir = if start_dir.len() > 0u64 { start_dir.clone() } else { "." }
+    let args: Vec<str> = []
+    args.push("--title")
+    args.push("Open image")
+    args.push("--getopenfilename")
+    args.push(dir.clone())
+    args.push(siv.dialogs.IMAGE_FILTER.clone())
+    match siv.dialogs.capture("kdialog", args) {
+        .Some(p) => return .Some(p)
+        .None => {}
+    }
+    let zargs: Vec<str> = []
+    zargs.push("--title=Open image")
+    zargs.push("--file-selection")
+    zargs.push("--filename=${dir}/")
+    siv.dialogs.capture("zenity", zargs)
+}
+
+/// Asks the desktop where to save a copy, suggesting `suggested`.
+pub fn pick_save(suggested: str) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("--title")
+    args.push("Save as")
+    args.push("--getsavefilename")
+    args.push(suggested.clone())
+    args.push(siv.dialogs.IMAGE_FILTER.clone())
+    match siv.dialogs.capture("kdialog", args) {
+        .Some(p) => return .Some(p)
+        .None => {}
+    }
+    let zargs: Vec<str> = []
+    zargs.push("--title=Save as")
+    zargs.push("--file-selection")
+    zargs.push("--save")
+    zargs.push("--confirm-overwrite")
+    zargs.push("--filename=${suggested}")
+    siv.dialogs.capture("zenity", zargs)
+}
