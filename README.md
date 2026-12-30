@@ -44,6 +44,8 @@ history / settings logic in plain testable Blood.
 scripts/vendor-libs.sh      # copy the system .so files into vendor/lib/ for the linker
 blood build -o siv           # builds ./siv
 blood test                   # 64 unit tests
+scripts/install.sh           # installs to ~/.local: binary, desktop entry, icon, default handler
+scripts/install.sh --uninstall
 ./siv photo.jpg              # open a file, its folder becomes the playlist
 ./siv *.png                  # explicit playlist
 ./siv ~/Pictures             # first supported file in a folder
@@ -103,6 +105,7 @@ the native Wayland backend; positioning and drop are then unavailable.
 | `formats.blood` | magic-byte sniffing for the rename offer |
 | `save.blood` | save-as / conversion |
 | `dialogs.blood` | file dialogs through kdialog (fallback zenity) |
+| `scripts/install.sh`, `scripts/vendor-libs.sh`, `packaging/` | install/uninstall into `~/.local` (desktop entry, icon, MIME defaults) and the vendor-library helper |
 | `vendor/xdnd.c` | native XDND (drag-and-drop) support compiled into the binary |
 
 ## Known limitations

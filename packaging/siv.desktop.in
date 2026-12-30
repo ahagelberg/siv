@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=siv
+GenericName=Image Viewer
+Comment=Fast keyboard-driven image viewer (Blood rewrite of simple-image-viewer)
+Exec=@EXEC@ %F
+TryExec=siv
+Icon=siv
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=@MIME_TYPES@
+Keywords=image;viewer;photo;picture;comic;pdf;

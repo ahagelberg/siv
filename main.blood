@@ -90,8 +90,8 @@ const MENU_BAR_H: f32 = 32.0
 const MENU_PANEL_W: f32 = 250.0
 const PERCENT: f32 = 100.0
 const XDG_MIME: str = "xdg-mime"
-const DESKTOP_FILE: str = "simple-image-viewer.desktop"
-const MIME_TYPES: str = "image/png\nimage/jpeg\nimage/gif\nimage/webp\nimage/bmp\nimage/tiff\nimage/svg+xml\napplication/pdf\n"
+const DESKTOP_FILE: str = "siv.desktop"
+const MIME_TYPES: str = "application/pdf\napplication/vnd.comicbook+zip\napplication/vnd.comicbook-rar\napplication/x-cbz\napplication/x-cbr\napplication/x-cb7\nimage/bmp\nimage/gif\nimage/jpeg\nimage/jxl\nimage/png\nimage/tiff\nimage/vnd.microsoft.icon\nimage/webp\nimage/x-canon-cr2\nimage/x-fuji-raf\nimage/x-nikon-nef\nimage/x-olympus-orf\nimage/x-panasonic-rw2\nimage/x-pentax-pef\nimage/x-portable-bitmap\nimage/x-portable-graymap\nimage/x-portable-pixmap\nimage/x-samsung-srw\nimage/x-sony-arw\nimage/x-tga\nimage/x-adobe-dng\nimage/vnd.radiance\n"
 
 const HELP_KEYS: [str; 21] = [
     "Space / Right / PgDn", "PgUp", "Left / Backspace / P", "N", "Enter", "Esc", "Shift+R / Shift+L", "R", "F", "0",
